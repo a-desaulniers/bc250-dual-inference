@@ -1,4 +1,4 @@
-# Dual BC-250 Qwen Inference using llama.cpp ``ggml-rpc-server``
+# Dual BC-250 Qwen4-35B-A3B, UD-IQ4_XS Inference using llama.cpp ``ggml-rpc-server``
 
 Qwen4-35B-A3B split across two AMD BC-250 boards (salvaged PS5-APU mining boards), running llama.cpp on Vulkan with the second board connected over gigabit Ethernet.
 
