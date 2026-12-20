@@ -1,6 +1,6 @@
-# Two BC-250s, one 35B model
+# Dual BC-250 Qwen Inference using llama.cpp ``ggml-rpc-server``
 
-Qwen4-35B-A3B split across two AMD BC-250 boards (salvaged PS5-APU mining boards), running llama.cpp on Vulkan with the second board connected over plain gigabit Ethernet.
+Qwen4-35B-A3B split across two AMD BC-250 boards (salvaged PS5-APU mining boards), running llama.cpp on Vulkan with the second board connected over gigabit Ethernet.
 
 **47.8 tok/s generation · 412 tok/s prompt processing · 128K context**
 
