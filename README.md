@@ -6,7 +6,7 @@ Qwen4-35B-A3B split across two AMD BC-250 boards (salvaged PS5-APU mining boards
 
 ![Where the time goes per generated token](docs/img/token-time.svg)
 
-The GPUs do most of the work. The gigabit link costs about a sixth of each token. (This is an estimate from measured speed and traffic, not a GPU profile.)
+Measured on a short prompt (about 52 tok/s, so 19.2 ms per token). The boards take turns, so the parts add up: about 80% is GPU work and 13% is the gigabit link. The single largest operation is the main board's vocabulary output (a 248K-row matrix, checked for every token and every draft). GPU times come from llama.cpp's Vulkan profiler (`GGML_VK_PERF_LOGGER=1`) on each board. Network time comes from the interface byte counters, and "round trips, sync, CPU" is what remains of the measured total.
 
 ## Results
 
@@ -20,6 +20,21 @@ The GPUs do most of the work. The gigabit link costs about a sixth of each token
 | Network traffic | 438 KB per generated token, about 17% of 1 GbE |
 
 Measured with llama.cpp `llama-server` and a fixed benchmark prompt (about 6K tokens of prompt, three generation runs averaged) using [`bench/bench.py`](bench/bench.py).
+
+### Standard benchmark (`llama-bench`)
+
+| Test | tok/s |
+|---|---|
+| pp512 | **451 ± 2.5** |
+| tg128 | **47.6 ± 0.5** |
+
+```bash
+llama-bench -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --rpc <second-board-ip>:50052 \
+  -ngl 99 -sm layer -ts 0.55/0.45 -fa 1 -ctk q8_0 -ctv q8_0 -t 8 -ub 512 \
+  -lm mmap --repack 0 -p 512 -n 128 -r 3
+```
+
+`llama-bench` doesn't use MTP drafting, and it starts from an empty context. Without `-lm mmap --repack 0` it copies the model into RAM and runs the main board out of memory.
 
 ## Hardware (per board)
 
@@ -102,13 +117,11 @@ Kernel arguments (GRUB, `GRUB_CMDLINE_LINUX_DEFAULT`):
 
 ```
 ttm.pages_limit=3670016 ttm.page_pool_size=3670016
-amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_enable=0
 amdgpu.bc250_cc_wgp_mask=0x1f,0x1f,0x1f,0x1f
 ```
 
 - `ttm.*` gives the GPU about 14 GiB of system memory (GTT).
 - `bc250_cc_wgp_mask` unlocks all 40 CUs. Use a smaller mask if some of your board's WGPs are unstable; see the kernel's docs.
-- The other `amdgpu.*` options come from the KytyPS5 emulator setup on this machine and are not needed for inference.
 
 Then `sudo grub-mkconfig -o /boot/grub/grub.cfg` and reboot. Check with `dmesg | grep active_cu_number` (expect 40).
 
