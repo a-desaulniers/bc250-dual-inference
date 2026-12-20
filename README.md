@@ -69,6 +69,10 @@ The boards are connected over 1 GbE through a switch, with a 0.33 ms average rou
 | [`spice_mcp.py`](mcp/spice_mcp.py) | `simulate_circuit` | Circuit simulation with ngspice: operating point, AC, DC and transient analyses, with summaries such as −3 dB points and overshoot. The tool writes the control commands itself, so a netlist cannot run shell commands. |
 | [`writing_mcp.py`](mcp/writing_mcp.py) | `get_writing_style` | Returns your writing-style guide ([`mcp/writing/style.md`](mcp/writing/style.md), an example to replace) and optional samples, so the model matches your voice when drafting. |
 
+![How web_search finds sources](docs/img/search-flow.svg)
+
+Each search runs twice at once: the plain question, and the same question limited to Q&A sites and Reddit, which search engines rarely return on their own. Both lists are merged, duplicates and blocked sites are dropped, and results are sorted by source type, so papers and official documentation come before forums and general web pages. The model then reads the pages it picks with `fetch_page`.
+
 Setup:
 
 ```bash
