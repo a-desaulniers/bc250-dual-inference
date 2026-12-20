@@ -1,0 +1,15 @@
+[Unit]
+Description=BC-250 SMU 8-core telemetry fix (unlock + metrics patch)
+After=dev-cyan_skillfish_gpu.device
+Wants=dev-cyan_skillfish_gpu.device
+Before=cyan-skillfish-governor-smu.service
+StartLimitIntervalSec=120
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/bc250-smu-unlock/apply-boot.sh
+
+[Install]
+WantedBy=multi-user.target

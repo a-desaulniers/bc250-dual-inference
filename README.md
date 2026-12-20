@@ -4,6 +4,10 @@ Qwen4-35B-A3B split across two AMD BC-250 boards (salvaged PS5-APU mining boards
 
 **47.8 tok/s generation · 412 tok/s prompt processing · 128K context**
 
+![Where the time goes per generated token](docs/img/token-time.svg)
+
+The GPUs do most of the work. The gigabit link costs about a sixth of each token. (This is an estimate from measured speed and traffic, not a GPU profile.)
+
 ## Results
 
 | Metric | Value |
@@ -15,7 +19,7 @@ Qwen4-35B-A3B split across two AMD BC-250 boards (salvaged PS5-APU mining boards
 | Chip power, idle | about 53 W (main board, GPU clock locked) |
 | Network traffic | 438 KB per generated token, about 17% of 1 GbE |
 
-Measured with llama.cpp `llama-server` and a fixed benchmark prompt (about 6K tokens of prompt, three generation runs averaged).
+Measured with llama.cpp `llama-server` and a fixed benchmark prompt (about 6K tokens of prompt, three generation runs averaged) using [`bench/bench.py`](bench/bench.py).
 
 ## Hardware (per board)
 
@@ -29,6 +33,8 @@ Measured with llama.cpp `llama-server` and a fixed benchmark prompt (about 6K to
 
 The boards are connected over 1 GbE through a switch, with a 0.33 ms average round trip.
 
+![Where each board's memory goes](docs/img/memory.svg)
+
 ## Software
 
 - **OS:** [CachyOS](https://cachyos.org) with the [`linux-cachyos-bc250`](https://github.com/MastaG/linux-cachyos-bc250) kernel and its patched Mesa
@@ -38,6 +44,42 @@ The boards are connected over 1 GbE through a switch, with a 0.33 ms average rou
 - **Inference:** [llama.cpp](https://github.com/ggml-org/llama.cpp), Vulkan (RADV) backend, RPC to the second board; the same commit on both boards (`8ea3a8cca`)
 - **Model:** [Huihui Qwen4-35B-A3B abliterated](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF), Unsloth UD-IQ4_XS quant (about 30 GB; mixture of experts with 3B active parameters)
 - **Extras:** vision (mmproj), MCP tools in the web UI, OpenAI- and Anthropic-compatible API used by the [Cline](https://github.com/cline/cline) agent
+
+## Repository layout
+
+| Path | What it is |
+|---|---|
+| [`scripts/start-server.sh`](scripts/start-server.sh) | Launches `llama-server` across both boards with the settings below |
+| [`scripts/gpu-clock.sh`](scripts/gpu-clock.sh) | Locks (or unlocks) the GPU clock on both boards |
+| [`scripts/smu-telemetry-boot.sh`](scripts/smu-telemetry-boot.sh), [`config/bc250-smu-telemetry.service`](config/bc250-smu-telemetry.service) | Reapplies the 8-core telemetry fix at boot |
+| [`config/cyan-skillfish-governor-smu.toml`](config/cyan-skillfish-governor-smu.toml) | GPU governor config (D-Bus on, kernel-side telemetry) |
+| [`config/qwen4-emdash-token-ids.txt`](config/qwen4-emdash-token-ids.txt) | Qwen4 token ids banned at sampling time (no em dashes) |
+| [`mcp/`](mcp/) | MCP tool servers for the web UI and agents (see below) |
+| [`bench/bench.py`](bench/bench.py) | Starts the server, measures load time, prompt processing, generation and network traffic |
+| [`bench/ee_eval/`](bench/ee_eval/) | 15 electrical engineering problems with known answers, to check accuracy after a change |
+
+## MCP tools
+
+`llama-server`'s web UI can call [MCP](https://modelcontextprotocol.io) tools during a chat. These four run on the main board:
+
+| Server | Tool | What it does |
+|---|---|---|
+| [`ee_mcp.py`](mcp/ee_mcp.py) | `run_python` | Isolated Python for engineering math: numpy, sympy and scipy, plus phasors, engineering notation, parallel impedance, symmetrical components, Δ/Y conversion, per-unit, E-series values and Laplace transforms. Each call runs in a fresh process with time and memory limits. |
+| [`web_mcp.py`](mcp/web_mcp.py) | `search_papers`, `web_search`, `fetch_page` | Paper search (OpenAlex), web search ranked by source quality (papers, datasheets and official docs first) using Tavily with free search engines as fallback, and page or PDF reading. Refuses to fetch local or private addresses. |
+| [`spice_mcp.py`](mcp/spice_mcp.py) | `simulate_circuit` | Circuit simulation with ngspice: operating point, AC, DC and transient analyses, with summaries such as −3 dB points and overshoot. The tool writes the control commands itself, so a netlist cannot run shell commands. |
+| [`writing_mcp.py`](mcp/writing_mcp.py) | `get_writing_style` | Returns your writing-style guide ([`mcp/writing/style.md`](mcp/writing/style.md), an example to replace) and optional samples, so the model matches your voice when drafting. |
+
+Setup:
+
+```bash
+python3 -m venv ~/mcp-venv && ~/mcp-venv/bin/pip install -r mcp/requirements.txt
+sudo pacman -S ngspice                     # for the SPICE tool
+mcp/make-config.sh ~/mcp-venv/bin/python   # writes mcp/mcp.json with this checkout's paths
+```
+
+`scripts/start-server.sh` passes `mcp/mcp.json` to `llama-server`. For web search, put a [Tavily](https://tavily.com) API key in `~/.config/web-mcp/tavily.key` (optional: without one it uses free engines). To use a tool from another MCP client, such as an editor over SSH, run `mcp/run.sh <name>` as a stdio server.
+
+The tools strip the extra keys that `llama-server` adds to every tool call (`conversation_id`, `cwd` and others), which FastMCP would otherwise reject.
 
 ## Setup
 
@@ -77,7 +119,16 @@ sudo python3 unlock.py && sudo python3 patcher.py
 sudo python3 patcher.py --check   # all sites should read OK
 ```
 
-A failed unlock can leave the SMU in a state that only a cold power-off clears. Boards running 6 cores don't need this step.
+To reapply it at every boot, before the governor starts:
+
+```bash
+sudo cp -r bc250-smu-unlock /opt/bc250-smu-unlock
+sudo install -m755 scripts/smu-telemetry-boot.sh /opt/bc250-smu-unlock/apply-boot.sh
+sudo cp config/bc250-smu-telemetry.service /etc/systemd/system/
+sudo systemctl enable bc250-smu-telemetry.service
+```
+
+The boot script skips the patch when the board runs 6 cores and retries up to three times if the SMU is busy. A failed unlock can leave the SMU in a state that only a cold power-off clears. Boards running 6 cores don't need this step.
 
 ### 3. GPU governor
 
@@ -126,6 +177,12 @@ cmake --build build --target llama-server ggml-rpc-server -j8
 ### 6. Main board: server
 
 ```bash
+RPC_HOST=<second-board-ip> API_KEY=<your-key> scripts/start-server.sh
+```
+
+The script locks the clock on both boards, then runs `llama-server` with these settings (paths, split, context size and the rest can be changed through environment variables; see the top of the script):
+
+```bash
 ./build/bin/llama-server \
   -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --mmproj models/mmproj-Qwen4-35B-A3B-F16.gguf --mmproj-device RPC0 \
@@ -149,6 +206,8 @@ Notes:
 
 ## Speed history
 
+![Generation speed over each change](docs/img/speed-history.svg)
+
 | tok/s | Change |
 |---|---|
 | 32 | Baseline |
@@ -160,6 +219,8 @@ Notes:
 Prompt processing went from 493 to 412 tok/s with the CachyOS move. The likely cause is that the driver now reports 40 CUs instead of 24, which changes how llama.cpp splits its matrix work; this has not been tested yet.
 
 ## Power and thermals
+
+![Main board power, idle and working](docs/img/power.svg)
 
 Agent workload (Cline), main board unless noted:
 
@@ -186,3 +247,4 @@ These are chip-level readings (PPT); power at the wall is higher. Idle stays at 
 - [filippor/cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor): GPU governor
 - [duggasco/bc250-40cu-unlock](https://github.com/duggasco/bc250-40cu-unlock): the original 40 CU research
 - [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), [huihui-ai](https://huggingface.co/huihui-ai) and [Unsloth](https://huggingface.co/unsloth) for the model files
+- Charts drawn with matplotlib's sketch mode in [Patrick Hand](https://fonts.google.com/specimen/Patrick+Hand) (SIL Open Font License)

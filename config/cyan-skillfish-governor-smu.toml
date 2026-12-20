@@ -1,0 +1,58 @@
+# cyan-skillfish-governor-smu config: stock behavior (capped at 1500 MHz) plus D-Bus control.
+# Raise the cap at runtime with: cyan-skillfish-performance-mode --range 1000 2000
+# (runtime changes reset to these values on service restart or reboot).
+
+[dbus]
+enabled = true
+
+# Same timing as the governor's upstream default-config.toml. With the built-in defaults
+# (sample 2000 us, adjust 20 ms) each cycle samples for 130 ms while holding the governor
+# lock and never sleeps, so the D-Bus thread starves and every call times out.
+[timing.intervals]
+sample = 250
+adjust = 100_000
+
+[frequency-range]
+min = 1000
+max = 1500
+
+[temperature]
+throttling = 85
+throttling_recovery = 75
+
+# Stock points (unchanged)
+[[safe-points]]
+frequency = 1000
+voltage = 700
+
+[[safe-points]]
+frequency = 1500
+voltage = 900
+
+# Upstream default-config.toml points above 1500 MHz (only used if the cap is raised)
+[[safe-points]]
+frequency = 1600
+voltage = 910
+
+[[safe-points]]
+frequency = 1700
+voltage = 920
+
+[[safe-points]]
+frequency = 1850
+voltage = 930
+
+[[safe-points]]
+frequency = 2000
+voltage = 960
+
+# Recommended by linux-cachyos-bc250 (its kernel already fixes the telemetry; fewer SMU round-trips).
+[gpu-usage]
+fix-metrics = false
+fix-freq    = false
+method      = "kernel"
+flush-every = 10
+temp-read   = "sysfs"
+
+[gpu]
+set-method = "kernel"

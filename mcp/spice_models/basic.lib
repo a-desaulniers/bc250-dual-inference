@@ -1,0 +1,28 @@
+* Basic device library for the SPICE MCP tool. Always included; reference these names directly.
+* Generic or widely published textbook models: good for coursework, not a substitute for vendor models.
+* Vendor model files can be copied into this folder and loaded with .include <filename>.
+
+* ---- diodes
+.model D1N4148 D(IS=2.52n RS=0.568 N=1.752 CJO=4p M=0.4 TT=20n BV=100 IBV=100u)
+.model D1N4007 D(IS=7.02767n RS=0.0341512 N=1.80803 EG=1.05743 XTI=5 BV=1000 IBV=0.1 CJO=10p VJ=0.7 M=0.5 FC=0.5 TT=100n)
+.model DZ5V1 D(IS=1n RS=5 N=1 BV=5.1 IBV=5m CJO=50p)
+.model LED_RED D(IS=1e-20 N=1.8 RS=3 BV=5 IBV=10u CJO=10p)
+
+* ---- bipolar transistors
+.model 2N3904 NPN(IS=1e-14 VAF=100 BF=300 IKF=0.4 XTB=1.5 BR=4 CJC=4p CJE=8p RB=20 RC=0.1 RE=0.1 TR=250n TF=350p ITF=1 VTF=2 XTF=3)
+.model 2N3906 PNP(IS=1e-14 VAF=100 BF=200 IKF=0.4 XTB=1.5 BR=4 CJC=4.5p CJE=10p RB=20 RC=0.1 RE=0.1 TR=250n TF=350p ITF=1 VTF=2 XTF=3)
+.model 2N2222 NPN(IS=14.34f XTI=3 EG=1.11 VAF=74.03 BF=255.9 NE=1.307 ISE=14.34f IKF=0.2847 XTB=1.5 BR=6.092 NC=2 ISC=0 IKR=0 RC=1 CJC=7.306p MJC=0.3416 VJC=0.75 FC=0.5 CJE=22.01p MJE=0.377 VJE=0.75 TR=46.91n TF=411.1p ITF=0.6 VTF=1.7 XTF=3 RB=10)
+
+* ---- MOSFETs (generic level 1, threshold 2 V)
+.model NMOS_GEN NMOS(LEVEL=1 VTO=2 KP=0.1 LAMBDA=0.01)
+.model PMOS_GEN PMOS(LEVEL=1 VTO=-2 KP=0.05 LAMBDA=0.01)
+
+* ---- op-amp: open-loop gain 1e5 (100 dB), single pole at 10 Hz, so GBW = 1 MHz.
+* Ideal output: no supply rails, no slew limit. Pins: non-inverting, inverting, output.
+.subckt OPAMP_IDEAL inp inn out
+Rin inp inn 10meg
+E1 n1 0 inp inn 1e5
+R1 n1 n2 1k
+C1 n2 0 15.915u
+E2 out 0 n2 0 1
+.ends OPAMP_IDEAL

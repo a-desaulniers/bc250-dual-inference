@@ -1,0 +1,20 @@
+# Generated per machine (absolute paths): mcp/make-config.sh writes it
+mcp/mcp.json
+
+# Personal writing samples for the writing tool
+mcp/writing/examples.md
+
+# Secrets, in case one is ever copied here
+*.key
+.env
+
+# Benchmark output and logs
+bench/*.log
+bench/*.out
+bench/results.jsonl
+bench/ee_eval/*.log
+bench/ee_eval/results.jsonl
+
+# Python
+__pycache__/
+.venv/
