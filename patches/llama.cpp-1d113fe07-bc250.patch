@@ -1,0 +1,3822 @@
+diff --git a/common/common.cpp b/common/common.cpp
+index dd0685d86..82b868034 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2059,6 +2059,22 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+         }
+         if (llama_model_has_decoder(model)) {
+             tmp.resize(std::min(tmp.size(), (size_t) params.n_batch));
++            // Warm up a full ubatch of varied tokens: compiles the prompt pipelines and touches all experts and embedding rows,
++            // so that the first prompt isn't slow (from llama250.cpp by Naster17). LLAMA_WARMUP_FULL=0 restores the short one.
++            const char * warm_full = getenv("LLAMA_WARMUP_FULL");
++            if (!warm_full || atoi(warm_full) != 0) {
++                const size_t n_warm = std::min({ (size_t) std::max(1, std::min(params.n_ubatch, params.n_batch)), (size_t) llama_n_ctx(lctx) });
++                const llama_token first = bos != LLAMA_TOKEN_NULL ? bos : 0;
++                const uint32_t n_vocab = (uint32_t) std::max(1, llama_vocab_n_tokens(vocab));
++                tmp.assign(1, first);
++                while (tmp.size() < n_warm) {
++                    llama_token t = (llama_token) (((uint32_t) tmp.size() * 2654435761u + 12345u) % n_vocab);
++                    if (t == eos || t == first) {
++                        t = (llama_token) ((t + 1) % n_vocab);
++                    }
++                    tmp.push_back(t);
++                }
++            }
+             common_batch batch = common_batch_get_one(lctx, tmp);
+             std::vector<float> zeros;
+             common_batch_set_zero_state(batch, model, zeros);
+@@ -2266,6 +2282,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.n_ctx             = params.n_ctx;
+     cparams.n_seq_max         = params.n_parallel;
+     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
++    // LLAMA_SPEC_N_RS_SEQ=N: allow undoing N tokens, so that n-gram drafts longer than the MTP n_max need no checkpoint
++    if (cparams.n_rs_seq > 0 && getenv("LLAMA_SPEC_N_RS_SEQ")) {
++        cparams.n_rs_seq = std::max<uint32_t>(cparams.n_rs_seq, atoi(getenv("LLAMA_SPEC_N_RS_SEQ")));
++    }
+     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
+     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
+     cparams.n_batch           = params.n_batch;
+@@ -2983,6 +3003,7 @@ void common_prompt_checkpoint::clear() {
+     data_tgt.clear();
+     data_dft.clear();
+     data_spec.clear();
++    device_slot.reset();
+ }
+ 
+ void common_prompt_checkpoint::update_pos(
+@@ -2998,6 +3019,8 @@ void common_prompt_checkpoint::update_tgt(
+         llama_context * ctx,
+         llama_seq_id seq_id,
+         llama_state_seq_flags flags) {
++    flags |= device_flags();
++
+     if (ctx == nullptr) {
+         return;
+     }
+@@ -3016,6 +3039,8 @@ void common_prompt_checkpoint::update_dft(
+         llama_context * ctx,
+         llama_seq_id seq_id,
+         llama_state_seq_flags flags) {
++    flags |= device_flags();
++
+     if (ctx == nullptr) {
+         return;
+     }
+@@ -3034,6 +3059,8 @@ bool common_prompt_checkpoint::load_tgt(
+         llama_context * ctx,
+         llama_seq_id seq_id,
+         llama_state_seq_flags flags) const {
++    flags |= device_flags();
++
+     if (ctx == nullptr) {
+         return true;
+     }
+@@ -3050,6 +3077,8 @@ bool common_prompt_checkpoint::load_dft(
+         llama_context * ctx,
+         llama_seq_id seq_id,
+         llama_state_seq_flags flags) const {
++    flags |= device_flags();
++
+     if (ctx == nullptr) {
+         return true;
+     }
+diff --git a/common/common.h b/common/common.h
+index 92a4d1fd2..4588a7d09 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -19,6 +19,7 @@
+ #include <algorithm>
+ #include <filesystem>
+ #include <fstream>
++#include <memory>
+ #include <cstdio>
+ #include <new>
+ 
+@@ -1423,6 +1424,14 @@ struct common_prompt_checkpoint {
+     // (e.g. eagle3's deferred-boundary g_embd row)
+     std::vector<uint8_t> data_spec;
+ 
++    // (optional) the number of the device storage that holds the tensor data of this checkpoint, data_tgt and data_dft
++    // then have only the metadata. The storage can be reused once all copies of the pointer are gone.
++    std::shared_ptr<const int> device_slot;
++
++    llama_state_seq_flags device_flags() const {
++        return device_slot ? LLAMA_STATE_SEQ_FLAGS_ON_DEVICE | LLAMA_STATE_SEQ_DEVICE_SLOT(*device_slot) : 0;
++    }
++
+     size_t size() const;
+ 
+     bool empty() const;
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd984..6c5afa23f 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -8,6 +8,11 @@
+ #include "ggml.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
++#include <fstream>
++#if defined(__SSE2__)
++#include <emmintrin.h>
++#endif
+ #include <cctype>
+ #include <climits>
+ #include <cmath>
+@@ -125,13 +130,18 @@ struct common_sampler {
+     // for rejection sampling; independent of the draft, or the target distribution is not preserved
+     std::mt19937 rng;
+ 
++    // > 0: the samplers up to and including top-k only look at tokens among the fast_k largest logits (and fast_extra),
++    // so only those become candidates instead of the whole vocabulary, see common_sampler_fast_init()
++    int32_t                  fast_k = 0;
++    std::vector<llama_token> fast_extra; // tokens with a positive bias
++
+     void reset() {
+         prev.clear();
+ 
+         llama_sampler_reset(chain);
+     }
+ 
+-    void set_logits(struct llama_context * ctx, int idx) {
++    void set_logits(struct llama_context * ctx, int idx, bool fast = false) {
+         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
+         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
+         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
+@@ -156,6 +166,11 @@ struct common_sampler {
+         } else {
+             const auto * logits = llama_get_logits_ith(ctx, idx);
+             GGML_ASSERT(logits != nullptr);
++            if (fast && fast_k > 0 && fast_k + (int) fast_extra.size() < n_vocab) {
++                select_largest(logits, n_vocab);
++                cur_p = { cur.data(), cur.size(), -1, false };
++                return;
++            }
+             cur.resize(n_vocab);
+             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+@@ -165,6 +180,48 @@ struct common_sampler {
+         cur_p = { cur.data(), cur.size(), -1, false };
+     }
+ 
++    // the fast_k largest logits and fast_extra, in token order
++    void select_largest(const float * logits, int32_t n_vocab) {
++        const auto cmp = [](const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; }; // min-heap
++
++        cur.clear();
++        int32_t i = 0;
++        for (; (int32_t) cur.size() < fast_k && i < n_vocab; ++i) {
++            cur.push_back({ i, logits[i], 0.0f });
++        }
++        std::make_heap(cur.begin(), cur.end(), cmp);
++
++        const auto add = [&](int32_t id) {
++            if (logits[id] > cur.front().logit) {
++                std::pop_heap(cur.begin(), cur.end(), cmp);
++                cur.back() = { id, logits[id], 0.0f };
++                std::push_heap(cur.begin(), cur.end(), cmp);
++            }
++        };
++#if defined(__SSE2__)
++        // most blocks hold nothing above the smallest candidate
++        for (; i + 16 <= n_vocab; i += 16) {
++            const __m128 thr = _mm_set1_ps(cur.front().logit);
++            const __m128 a = _mm_or_ps(_mm_cmpgt_ps(_mm_loadu_ps(logits + i),     thr), _mm_cmpgt_ps(_mm_loadu_ps(logits + i + 4),  thr));
++            const __m128 b = _mm_or_ps(_mm_cmpgt_ps(_mm_loadu_ps(logits + i + 8), thr), _mm_cmpgt_ps(_mm_loadu_ps(logits + i + 12), thr));
++            if (_mm_movemask_ps(_mm_or_ps(a, b)) != 0) {
++                for (int32_t j = i; j < i + 16; ++j) {
++                    add(j);
++                }
++            }
++        }
++#endif
++        for (; i < n_vocab; ++i) {
++            add(i);
++        }
++        for (const llama_token id : fast_extra) {
++            if (std::none_of(cur.begin(), cur.end(), [id](const llama_token_data & d) { return d.id == id; })) {
++                cur.push_back({ id, logits[id], 0.0f });
++            }
++        }
++        std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) { return a.id < b.id; });
++    }
++
+     common_time_meas tm() {
+         return common_time_meas(t_total_us, params.no_perf);
+     }
+@@ -188,6 +245,52 @@ std::string common_params_sampling::print() const {
+     return std::string(result);
+ }
+ 
++// LLAMA_FAST_SAMPLE=0 turns the candidate preselection off, LLAMA_FAST_SAMPLE_OFF_FILE while the file exists
++bool common_sampler_fast_enabled() {
++    static const bool   enabled  = getenv("LLAMA_FAST_SAMPLE") == nullptr || atoi(getenv("LLAMA_FAST_SAMPLE")) != 0;
++    static const char * off_file = getenv("LLAMA_FAST_SAMPLE_OFF_FILE");
++    return enabled && !(off_file && std::ifstream(off_file).good());
++}
++
++// How many of the largest logits can matter when the chain cuts to the top k: k, plus every token that a bias or a penalty
++// may push down before. Tokens with a positive bias can come from anywhere and are added by id.
++static void common_sampler_fast_init(struct common_sampler * gsmpl, const std::vector<llama_logit_bias> & bias) {
++    const auto & p = gsmpl->params;
++    if (p.mirostat != 0) {
++        return;
++    }
++    int32_t n = (int32_t) bias.size();
++    for (const auto & type : p.samplers) {
++        if (type == COMMON_SAMPLER_TYPE_PENALTIES) {
++            if (p.penalty_last_n == 0 || (p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f)) {
++                continue;
++            }
++            if (p.penalty_last_n < 0 || p.penalty_repeat < 1.0f || p.penalty_freq < 0.0f || p.penalty_present < 0.0f) {
++                return;
++            }
++            n += p.penalty_last_n;
++        } else if (type == COMMON_SAMPLER_TYPE_DRY) {
++            if (p.dry_multiplier != 0.0f) {
++                return;
++            }
++        } else if (type == COMMON_SAMPLER_TYPE_TOP_N_SIGMA) {
++            if (p.top_n_sigma > 0.0f) {
++                return; // needs the mean over the vocabulary
++            }
++        } else if (type == COMMON_SAMPLER_TYPE_TOP_K && p.top_k > 0 && p.top_k + n <= 1024) {
++            gsmpl->fast_k = p.top_k + n;
++            for (const auto & b : bias) {
++                if (b.bias > 0.0f && std::find(gsmpl->fast_extra.begin(), gsmpl->fast_extra.end(), b.token) == gsmpl->fast_extra.end()) {
++                    gsmpl->fast_extra.push_back(b.token);
++                }
++            }
++            return;
++        } else {
++            return;
++        }
++    }
++}
++
+ struct common_sampler * common_sampler_init(
+         const struct llama_model * model,
+         struct common_params_sampling & params) {
+@@ -335,8 +438,8 @@ struct common_sampler * common_sampler_init(
+     }
+ 
+     // logit bias: user biases + model suppress tokens (-INFINITY)
++    std::vector<llama_logit_bias> merged = params.logit_bias;
+     {
+-        std::vector<llama_logit_bias> merged = params.logit_bias;
+ 
+         int32_t n_suppress = 0;
+         const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+@@ -450,6 +553,7 @@ struct common_sampler * common_sampler_init(
+         // mix it, the chain and the draft are seeded from this one too
+         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+     };
++    common_sampler_fast_init(result, merged);
+ 
+     return result;
+ }
+@@ -533,6 +637,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+         /* .cur     = */ gsmpl->cur,
+         /* .cur_p   = */ gsmpl->cur_p,
+         /* .rng     = */ gsmpl->rng,
++        /* .fast_k  = */ gsmpl->fast_k,
++        /* .extra   = */ gsmpl->fast_extra,
+     };
+ }
+ 
+@@ -554,6 +660,8 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+     dst->cur_p      = src->cur_p;
+     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+     dst->rng        = src->rng;
++    dst->fast_k     = src->fast_k;
++    dst->fast_extra = src->fast_extra;
+     dst->t_total_us = src->t_total_us;
+ }
+ 
+@@ -624,7 +732,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     auto & chain = gsmpl->chain;
+     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+ 
+-    gsmpl->set_logits(ctx, idx);
++    // a forced end of the reasoning and a grammar that goes first can pick any token, so they need the whole vocabulary
++    const bool fast = common_sampler_fast_enabled() && !grammar_first &&
++        !(rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING);
++
++    gsmpl->set_logits(ctx, idx, fast);
+ 
+     // Check if a backend sampler has already sampled a token in which case we
+     // return that token id directly.
+diff --git a/common/sampling.h b/common/sampling.h
+index f19bd27c4..4aa72bed9 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -49,6 +49,9 @@ void                    common_sampler_reset (struct common_sampler * gsmpl);
+ struct common_sampler * common_sampler_clone (struct common_sampler * gsmpl);
+ void                    common_sampler_copy  (const struct common_sampler * src, struct common_sampler * dst);
+ 
++// false while LLAMA_FAST_SAMPLE=0 or LLAMA_FAST_SAMPLE_OFF_FILE turn the faster candidate selection off (A/B tests)
++bool common_sampler_fast_enabled();
++
+ // arguments can be nullptr to skip printing
+ void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl);
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index c91ab11c3..5b015e6a0 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -67,6 +67,15 @@ static void spec_retune(
+     sparams.seed     = cur.seed == LLAMA_DEFAULT_SEED ? cur.seed : cur.seed ^ 0x85ebca6bu;
+     sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
+ 
++    // LLAMA_DRAFT_TOP_P=x: cut the tail of q like the target's top-p does, so that p and q overlap more.
++    // Off while LLAMA_DRAFT_TOP_P_OFF_FILE exists (looked up when the seed or temperature changes).
++    static const float  top_p     = getenv("LLAMA_DRAFT_TOP_P") ? atof(getenv("LLAMA_DRAFT_TOP_P")) : 1.0f;
++    static const char * top_p_off = getenv("LLAMA_DRAFT_TOP_P_OFF_FILE");
++    if (top_p < 1.0f && !(top_p_off && std::ifstream(top_p_off).good())) {
++        sparams.top_p    = top_p;
++        sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TEMPERATURE };
++    }
++
+     smpls[seq_id].reset(common_sampler_init(model, sparams));
+ }
+ 
+@@ -213,6 +222,9 @@ struct common_speculative_impl {
+ 
+     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+ 
++    // finish work that was put off until the next draft, called when a sequence stops generating
++    virtual void flush(llama_seq_id /*seq_id*/) {}
++
+     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
+     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
+     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+@@ -2028,6 +2040,231 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     int32_t n_batch_tgt = 0;
+     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+ 
++    // The catch-up on a verification batch has no output, so it can be decoded together with the first draft token
++    // instead of on its own. The tokens and their h rows wait here until draft(), or until flush() if no draft follows.
++    // LLAMA_MTP_DEFER=0 turns it off, LLAMA_MTP_DEFER_OFF_FILE while the file exists (for A/B tests in one process).
++    struct deferred_token {
++        llama_token        id;
++        llama_pos          pos;
++        std::vector<float> h;
++    };
++    static constexpr int32_t DEFER_MAX_TOKENS = 8;
++    std::vector<std::vector<deferred_token>> deferred;  // [n_seq]
++    int32_t                                  deferred_base = 0; // tokens in deferred[0] from before the last batch
++    std::vector<bool>                        host_rows; // [n_seq] verify_h holds the verify rows although dev_rows is set
++
++    // Running ahead (LLAMA_AHEAD=1): while the target's remote layers compute, continue the draft with the token that follows
++    // it and the draft after that, and let the remote layers start on those. If all of it was right, the next draft() has
++    // its result already. LLAMA_AHEAD_OFF_FILE turns it off while the file exists, LLAMA_AHEAD_MIN_P is the lowest
++    // probability of the guess that is worth a try.
++    struct ahead_state {
++        // the draft the target is verifying: tokens from pos0 on and the h row that goes with each
++        bool                            armed = false;
++        bool                            chained = false; // that draft was made ahead
++        llama_pos                       pos0  = 0;
++        std::vector<llama_token>        tokens;
++        std::vector<std::vector<float>> h;
++        float                           p     = 1.0f;
++        bool                            use_q = false;
++
++        // the guess that was started
++        bool                            ready = false;
++        llama_pos                       next_pos0 = 0;
++        llama_token                     next_id   = 0;
++        std::vector<llama_token>        next_draft;
++        std::vector<std::vector<llama_token_data>> next_q;
++        std::vector<std::vector<float>> next_h; // the h row that goes with each token of next_draft
++        float                           next_p = 1.0f;
++
++        bool    keep_deferred = false; // the last draft() took the guess, so the deferred tokens still wait
++        int64_t n_started = 0;
++        int64_t n_right   = 0;
++    } ahead;
++    common_batch ahead_batch_tgt;
++    bool         ahead_record = false; // draft_impl() keeps the h rows
++    bool         ahead_registered = false;
++
++    static bool ahead_enabled() {
++        static const bool   enabled  = getenv("LLAMA_AHEAD") != nullptr && atoi(getenv("LLAMA_AHEAD")) != 0;
++        static const char * off_file = getenv("LLAMA_AHEAD_OFF_FILE");
++        return enabled && !(off_file && std::ifstream(off_file).good());
++    }
++
++    // LLAMA_AHEAD_CHAIN=0: no guess while the target verifies a draft that was itself made ahead
++    static bool ahead_chain_enabled() {
++        static const bool   enabled  = getenv("LLAMA_AHEAD_CHAIN") == nullptr || atoi(getenv("LLAMA_AHEAD_CHAIN")) != 0;
++        static const char * off_file = getenv("LLAMA_AHEAD_CHAIN_OFF_FILE");
++        return enabled && !(off_file && std::ifstream(off_file).good());
++    }
++
++    // the lowest probability of the draft made ahead that is worth a chained guess: a wrong one delays the local layers
++    static float ahead_chain_min_p() {
++        static const float  gate     = getenv("LLAMA_AHEAD_CHAIN_MIN_P") ? (float) atof(getenv("LLAMA_AHEAD_CHAIN_MIN_P")) : 0.0f;
++        static const char * off_file = getenv("LLAMA_CHAIN_GATE_OFF_FILE");
++        return off_file && std::ifstream(off_file).good() ? 0.0f : gate;
++    }
++
++    // called while the target decodes the draft
++    bool ahead_callback(bool query) {
++        if (query || !ahead.armed) {
++            return ahead.armed;
++        }
++        ahead.armed = false;
++
++        auto * ctx_dft = params.ctx_dft;
++        auto * smpl    = smpls[0].get();
++        const size_t n_draft = ahead.tokens.size() - 1;
++
++        // after a draft that was made ahead, the verified tokens before it still wait for their catch-up
++        const bool has_deferred = !deferred[0].empty();
++        if (has_deferred && (deferred[0].back().pos + 1 != ahead.pos0 ||
++                llama_memory_seq_pos_max(llama_get_memory(ctx_dft), 0) + 1 != deferred[0].front().pos)) {
++            return false;
++        }
++        batch.clear();
++        add_deferred(deferred[0], 0);
++        i_last[0] = -1;
++        for (size_t i = 0; i <= n_draft; ++i) {
++            const int32_t idx = batch.add(ahead.tokens[i], ahead.pos0 + (llama_pos) i, 0, i == n_draft);
++            batch.set_embd_state(idx, { ahead.h[i].data(), 1, (size_t) n_embd });
++            i_last[0] = idx;
++        }
++
++        static const float p_min = getenv("LLAMA_AHEAD_MIN_P") ? (float) atof(getenv("LLAMA_AHEAD_MIN_P")) : 0.1f;
++
++        const llama_pos next_pos0 = ahead.pos0 + (llama_pos) n_draft + 1;
++        std::vector<llama_token> guess;
++        ahead.next_q.clear();
++        ahead.next_h.clear();
++        ahead.next_p = 1.0f;
++        while (true) {
++            if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
++                break;
++            }
++            deferred[0].clear(); // caught up with the h rows of the target, stays in the memory
++            batch.clear();
++            const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[0], true);
++            const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[0]);
++            const auto  * cur_p = common_sampler_get_candidates(smpl, true);
++
++            // the token after the draft is not a draft token, the best guess for it is the likeliest one
++            const bool        first = guess.empty();
++            const llama_token id    = ahead.use_q && !first ? id_sampled : cur_p->data[0].id;
++            if (first && ahead.p * cur_p->data[0].p < p_min) {
++                break;
++            }
++            if (!first && cur_p->data[0].p < params.p_min) {
++                break;
++            }
++            common_sampler_accept(smpl, id, true);
++            if (!first && ahead.use_q) {
++                ahead.next_q.emplace_back(cur_p->data, cur_p->data + cur_p->size);
++            }
++            if (!first) {
++                ahead.next_h.emplace_back(h_row, h_row + n_embd);
++                ahead.next_p *= cur_p->data[0].p;
++            }
++            guess.push_back(id);
++            if (guess.size() == n_draft + 1) {
++                break;
++            }
++            const int32_t idx = batch.add(id, next_pos0 + (llama_pos) guess.size() - 1, 0, true);
++            batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
++            i_last[0] = idx;
++        }
++        batch.clear();
++        // the catch-up decodes these positions again with the h rows of the target
++        llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, ahead.pos0, -1);
++
++        if (guess.size() != n_draft + 1) {
++            return false;
++        }
++        // a chained draft is further from the last h row of the target, a new draft is better unless this one is likely
++        static const float draft_min_p = getenv("LLAMA_AHEAD_CHAIN_DRAFT_P") ? (float) atof(getenv("LLAMA_AHEAD_CHAIN_DRAFT_P")) : 0.0f;
++        // not for sampled drafts: keeping a draft depending on what was drawn would change its distribution from next_q
++        if (ahead.chained && !ahead.use_q && ahead.next_p < draft_min_p) {
++            return false;
++        }
++        ahead_batch_tgt.clear();
++        for (size_t i = 0; i < guess.size(); ++i) {
++            ahead_batch_tgt.add(guess[i], next_pos0 + (llama_pos) i, 0, true);
++        }
++        if (llama_process_ahead(params.ctx_tgt, ahead_batch_tgt.get()) != 0) {
++            return false;
++        }
++        ahead.n_started++;
++        ahead.ready     = true;
++        ahead.next_pos0 = next_pos0;
++        ahead.next_id   = guess[0];
++        ahead.next_draft.assign(guess.begin() + 1, guess.end());
++        return true;
++    }
++
++    // the draft that was made ahead, if the target accepted everything before it
++    bool ahead_take(common_speculative_draft_params & dp) {
++        const bool ready = ahead.ready;
++        ahead.ready         = false;
++        ahead.keep_deferred = false;
++        if (!ready || dp.pos0 != ahead.next_pos0 || dp.id_last != ahead.next_id || dp.n_max < (int32_t) ahead.next_draft.size() ||
++            (dp.result_q != nullptr && params.probabilistic) != ahead.use_q || !dp.result->empty() || !defer_enabled()) {
++            return false;
++        }
++        *dp.result = ahead.next_draft;
++        if (ahead.use_q) {
++            for (auto & q : ahead.next_q) {
++                dp.result_q->emplace_back(q.begin(), q.end());
++            }
++        } else {
++            dp.result_q = nullptr;
++        }
++        ahead.keep_deferred = true;
++        ahead.n_right++;
++        if (ahead_chain_enabled() && ahead_enabled() && ahead.next_p >= ahead_chain_min_p()) {
++            ahead.armed   = true;
++            ahead.chained = true;
++            ahead.pos0   = dp.pos0;
++            ahead.p      = ahead.next_p;
++            ahead.tokens = { dp.id_last };
++            ahead.tokens.insert(ahead.tokens.end(), ahead.next_draft.begin(), ahead.next_draft.end());
++            ahead.h      = { pending_h[0] };
++            ahead.h.insert(ahead.h.end(), ahead.next_h.begin(), ahead.next_h.end());
++        }
++        return true;
++    }
++
++    static bool defer_enabled() {
++        static const bool   enabled  = getenv("LLAMA_MTP_DEFER") == nullptr || atoi(getenv("LLAMA_MTP_DEFER")) != 0;
++        static const char * off_file = getenv("LLAMA_MTP_DEFER_OFF_FILE");
++        return enabled && !(off_file && std::ifstream(off_file).good());
++    }
++
++    void add_deferred(const std::vector<deferred_token> & tokens, llama_seq_id seq_id) {
++        for (const auto & t : tokens) {
++            const int32_t idx = batch.add(t.id, t.pos, seq_id, false);
++            batch.set_embd_state(idx, { t.h.data(), 1, (size_t) n_embd });
++        }
++    }
++
++    void flush(llama_seq_id seq_id) override {
++        if (seq_id < 0 || seq_id >= (llama_seq_id) deferred.size() || deferred[seq_id].empty()) {
++            return;
++        }
++        const auto tokens = std::move(deferred[seq_id]);
++        deferred[seq_id].clear();
++
++        // skip if the draft context was rolled back or replaced in the meantime
++        if (llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id) + 1 != tokens.front().pos) {
++            return;
++        }
++        batch.clear();
++        add_deferred(tokens, seq_id);
++        const int32_t rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++        if (rc != 0) {
++            SPC_WRN("deferred catch-up failed rc=%d\n", (int) rc);
++        }
++        batch.clear();
++    }
++
+     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
+         , params(params.draft)
+@@ -2105,6 +2342,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
+         verify_row0.assign(n_seq, -1);
++        deferred.assign(n_seq, {});
++        host_rows.assign(n_seq, false);
+ 
+         // shared memory and chained heads keep the host rows
+         if (!is_mem_shared && !chain_heads) {
+@@ -2115,10 +2354,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
++
++        if (n_seq == 1 && dev_rows && getenv("LLAMA_AHEAD") != nullptr && atoi(getenv("LLAMA_AHEAD")) != 0) {
++            ahead_batch_tgt  = common_batch(ctx_tgt);
++            ahead_registered = true;
++            llama_set_ahead_callback(ctx_tgt, [](bool query, void * p) {
++                return ((common_speculative_impl_draft_mtp *) p)->ahead_callback(query);
++            }, this);
++        }
+     }
+ 
+     ~common_speculative_impl_draft_mtp() override {
+         auto * ctx_dft = this->params.ctx_dft;
++        if (ahead_registered) {
++            llama_set_ahead_callback(this->params.ctx_tgt, nullptr, nullptr);
++            SPC_INF("running ahead: %lld started, %lld right\n", (long long) ahead.n_started, (long long) ahead.n_right);
++        }
+         if (dev_rows) {
+             llama_set_ctx_state_src(ctx_dft, nullptr);
+             llama_set_embeddings_nextn_dev(this->params.ctx_tgt, false);
+@@ -2187,6 +2438,50 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+ 
++        ahead.armed = false;
++        const bool keep_deferred = ahead.keep_deferred && n_seq == 1 && !deferred[0].empty() &&
++            deferred[0].back().pos + 1 == batch_in.tokens[0].pos[0];
++        ahead.keep_deferred = false;
++
++        // no draft() since the last batch
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            // after a rollback the batch decodes some of the deferred positions again
++            if (i_batch_beg[seq_id] >= 0) {
++                const llama_pos pos_beg = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
++                auto & d = deferred[seq_id];
++                while (!d.empty() && d.back().pos >= pos_beg) {
++                    d.pop_back();
++                }
++            }
++            if (!keep_deferred) {
++                flush(seq_id);
++            }
++            host_rows[seq_id] = false;
++        }
++
++        // a verification batch: every token has an output
++        if (n_seq == 1 && dev_rows && n_tokens <= DEFER_MAX_TOKENS && defer_enabled() &&
++            std::all_of(batch_in.tokens.begin(), batch_in.tokens.end(), [](const common_batch::token & t) {
++                return t.output && t.id != LLAMA_TOKEN_NULL && t.seq_id == 0;
++            })) {
++            auto & rows = verify_h[0];
++            rows.resize((size_t) n_tokens * n_embd);
++            if (llama_get_embeddings_nextn_rows(ctx_tgt, 0, n_tokens, rows.data())) {
++                deferred_base = (int32_t) deferred[0].size();
++                for (int k = 0; k < n_tokens; ++k) {
++                    const float * h = k == 0 ? pending_h[0].data() : rows.data() + (size_t) (k - 1) * n_embd;
++                    deferred[0].push_back({ batch_in.tokens[k].id, batch_in.tokens[k].pos[0], std::vector<float>(h, h + n_embd) });
++                }
++                host_rows[0]     = true;
++                verify_h_rows[0] = n_tokens;
++                verify_row0[0]   = 0;
++                std::memcpy(pending_h[0].data(), rows.data() + (size_t) (n_tokens - 1) * n_embd, row_bytes);
++                return true;
++            }
++        }
++
++        flush(0); // nothing is left unless keep_deferred was set
++
+         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
+         if (!is_mem_shared) {
+             batch.clear();
+@@ -2308,9 +2603,70 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         return true;
+     }
+ 
++    // measurement only: LLAMA_SPEC_CTRL=file with "depth keep": draft `depth` tokens, log them, pass `keep` to the target
++    struct spec_ctrl { int depth = -1; int keep = -1; };
++    static spec_ctrl read_ctrl() {
++        static const char * path = getenv("LLAMA_SPEC_CTRL");
++        spec_ctrl c;
++        if (path) { if (FILE * f = fopen(path, "r")) { if (fscanf(f, "%d %d", &c.depth, &c.keep) != 2) { c = {}; } fclose(f); } }
++        return c;
++    }
++
+     void draft(common_speculative_draft_params_vec & dparams) override {
++        ahead.armed = false;
++        if (n_seq == 1 && dparams[0].drafting && ahead_take(dparams[0])) {
++            return;
++        }
++        ahead.tokens.clear();
++        ahead.h.clear();
++        ahead.p = 1.0f;
++        const bool ahead_want = ahead_registered && dparams[0].drafting && ahead_enabled() && defer_enabled();
++        ahead_record = ahead_want;
++        const spec_ctrl ctrl = read_ctrl();
++        const int32_t n_max_saved = params.n_max;
++        if (ctrl.depth > 0) { params.n_max = ctrl.depth; }
++        std::string dump;
++        draft_impl(dparams, ctrl.depth > 0 ? &dump : nullptr);
++        params.n_max = n_max_saved;
++        ahead_record = false;
++        // fewer tokens than usual would need another graph
++        if (ahead_want && ctrl.depth <= 0 && (int32_t) dparams[0].result->size() == n_max_saved && ahead.h.size() == dparams[0].result->size() + 1) {
++            ahead.armed   = true;
++            ahead.chained = false;
++            ahead.pos0   = dparams[0].pos0;
++            ahead.use_q  = dparams[0].result_q != nullptr;
++            ahead.tokens = { dparams[0].id_last };
++            ahead.tokens.insert(ahead.tokens.end(), dparams[0].result->begin(), dparams[0].result->end());
++        }
++        if (ctrl.depth > 0) {
++            auto & dp = dparams[0];
++            if (dp.drafting) {
++                fprintf(stderr, "[chain] %d %d |%s\n", (int) dp.pos0, (int) dp.id_last, dump.c_str());
++                if ((int) dp.result->size() > ctrl.keep) { dp.result->resize(ctrl.keep); }
++                llama_memory_seq_rm(llama_get_memory(params.ctx_dft), 0, dp.pos0 + std::max(1, ctrl.keep), -1);
++            }
++        }
++    }
++
++    void draft_impl(common_speculative_draft_params_vec & dparams, std::string * dump) {
+         auto & ctx_dft = params.ctx_dft;
+ 
++        // take over the deferred catch-up; the h rows must stay valid until the decode
++        std::vector<std::vector<deferred_token>> catchup(n_seq);
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            if (deferred[seq_id].empty() || !dparams[seq_id].drafting) {
++                continue;
++            }
++            const bool contiguous = deferred[seq_id].back().pos + 1 == dparams[seq_id].pos0 &&
++                llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id) + 1 == deferred[seq_id].front().pos;
++            if (contiguous) {
++                catchup[seq_id] = std::move(deferred[seq_id]);
++                deferred[seq_id].clear();
++            } else {
++                flush(seq_id);
++            }
++        }
++
+         batch.clear();
+ 
+         // keep track of which sequences are still drafting
+@@ -2341,6 +2697,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 common_sampler_reset(smpls[seq_id].get());
+             }
+ 
++            add_deferred(catchup[seq_id], seq_id);
++
+             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
+             batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+ 
+@@ -2353,6 +2711,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         int i = 0;
+ 
++        // Draft length by confidence: p_cum is the probability that the whole draft so far is right, by the draft's own estimate.
++        // A token is dropped below LLAMA_DRAFT_P_KEEP, and the draft goes on while p_cum stays above LLAMA_DRAFT_P_NEXT.
++        // While LLAMA_DRAFT_P_OFF_FILE exists: a fixed length of LLAMA_DRAFT_N_FIXED tokens.
++        static const float  p_keep     = getenv("LLAMA_DRAFT_P_KEEP")  ? atof(getenv("LLAMA_DRAFT_P_KEEP"))  : 0.0f;
++        static const float  p_next     = getenv("LLAMA_DRAFT_P_NEXT")  ? atof(getenv("LLAMA_DRAFT_P_NEXT"))  : 0.0f;
++        static const int    n_fixed    = getenv("LLAMA_DRAFT_N_FIXED") ? atoi(getenv("LLAMA_DRAFT_N_FIXED")) : 2;
++        static const char * p_off_file = getenv("LLAMA_DRAFT_P_OFF_FILE");
++        static const bool   p_log      = getenv("LLAMA_DRAFT_LOG") != nullptr;
++        const bool p_off = p_off_file && std::ifstream(p_off_file).good();
++        std::vector<float> p_cum(n_seq, 1.0f);
++
+         while (n_drafting > 0) {
+             // each step decodes under a different head, i.e. a different decoder layer, and
+             // KV is per layer. process() filled this layer's KV only for positions < pos0
+@@ -2402,8 +2771,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 // add drafted token for each sequence
+                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+ 
++                p_cum[seq_id] *= cur_p->data[0].p;
++                if (p_log) {
++                    fprintf(stderr, "[draft] pos=%d id=%d p=%.4f cum=%.4f\n", i, id, cur_p->data[0].p, p_cum[seq_id]);
++                }
++                if (dump) { char b[64]; snprintf(b, sizeof(b), " %d:%.3f", (int) id, cur_p->data[0].p); *dump += b; }
++
+                 // only collect very high-confidence draft tokens
+-                if (cur_p->data[0].p < params.p_min) {
++                if (cur_p->data[0].p < params.p_min || (!p_off && p_cum[seq_id] < p_keep)) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+ 
+@@ -2417,11 +2792,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+                 result.push_back(id);
+ 
++                if (ahead_record) {
++                    if (ahead.h.empty()) {
++                        ahead.h.push_back(pending_h[seq_id]);
++                    }
++                    ahead.h.emplace_back(h_row, h_row + n_embd);
++                    ahead.p *= cur_p->data[0].p;
++                }
++
+                 if (dp.result_q) {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                if (params.n_max <= (int) result.size() || (p_off ? (int) result.size() >= n_fixed : p_cum[seq_id] < p_next)) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2475,6 +2858,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     }
+ 
+     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
++        static const bool p_log = getenv("LLAMA_DRAFT_LOG") != nullptr;
++        if (p_log) {
++            fprintf(stderr, "[draft] accepted=%d\n", (int) n_accepted);
++        }
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+             return;
+         }
+@@ -2485,7 +2872,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+ 
+         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
+-        if (dev_rows) {
++        if (host_rows[seq_id] && (int32_t) deferred[seq_id].size() > deferred_base + i_h + 1) {
++            deferred[seq_id].resize(deferred_base + i_h + 1); // the rejected tokens
++        }
++        if (dev_rows && !host_rows[seq_id]) {
+             // process() already fetched the last row
+             if (i_h != n_rows - 1) {
+                 llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
+@@ -2516,6 +2906,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         if (data.size() != row_bytes) {
+             return;
+         }
++        deferred[seq_id].clear(); // belongs to the state that is replaced
++        ahead.armed = ahead.ready = ahead.keep_deferred = false;
+         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+     }
+ };
+@@ -3653,7 +4045,15 @@ void common_speculative_draft(common_speculative * spec) {
+         }
+     }
+ 
++    // for testing: no n-gram drafts while LLAMA_NGRAM_OFF_FILE exists
++    static const char * ngram_off_file = getenv("LLAMA_NGRAM_OFF_FILE");
++    const bool ngram_off = ngram_off_file && std::ifstream(ngram_off_file).good();
++
+     for (auto & impl : spec->impls) {
++        if (ngram_off && impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
++            continue;
++        }
++
+         {
+             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
+             impl->draft(dparams);
+@@ -3720,6 +4120,15 @@ void common_speculative_draft(common_speculative * spec) {
+     }
+ }
+ 
++void common_speculative_flush(common_speculative * spec, llama_seq_id seq_id) {
++    if (spec == nullptr) {
++        return;
++    }
++    for (auto & impl : spec->impls) {
++        impl->flush(seq_id);
++    }
++}
++
+ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
+     common_speculative_impl * impl = spec->impl_last[seq_id];
+ 
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f35..a2b1bead0 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -99,6 +99,9 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
+ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
+ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+ 
++// finish work that was put off until the next draft, call when a sequence stops generating
++void common_speculative_flush(common_speculative * spec, llama_seq_id seq_id);
++
+ // print statistics about the speculative decoding
+ void common_speculative_print_stats(const common_speculative * spec);
+ 
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 2c8434b8c..3d395286d 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -401,6 +401,17 @@ extern "C" {
+     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
+ 
+     // Set a callback to be called when the inputs weights of a split are being copied
++    // Running ahead: while the last split waits for a remote split, the remote can already compute its split for a guess of the next graph inputs.
++    // The callback is called with query = true to ask if there is a guess, then with query = false while the remote computes.
++    // It may use other schedulers, then set the graph inputs of the guess and call ggml_backend_sched_compute_ahead.
++    // The next computation uses the result if the inputs of the remote split are identical, else `restore` is computed first.
++    // `snapshot` and `restore` save and restore what the remote split overwrites; they must stay valid until the scheduler is freed or idle.
++    typedef bool (*ggml_backend_sched_ahead_callback)(bool query, void * user_data);
++    GGML_API void                 ggml_backend_sched_set_ahead_callback(ggml_backend_sched_t sched, ggml_backend_sched_ahead_callback callback, void * user_data);
++    GGML_API ggml_backend_t       ggml_backend_sched_ahead_backend(ggml_backend_sched_t sched); // the remote backend, NULL outside of the callback
++    GGML_API bool                 ggml_backend_sched_compute_ahead(ggml_backend_sched_t sched, struct ggml_cgraph * snapshot, struct ggml_cgraph * restore);
++    GGML_API void                 ggml_backend_sched_ahead_cancel(ggml_backend_sched_t sched); // before anything else reads or writes the state of the remote
++
+     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
+ 
+     // Set a callback to be called when the compute buffers of a graph are being reallocated
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 2e7e0ed7f..e476fb5b9 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -23,6 +23,10 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
++#include <fstream>
++#include <chrono>
++#include <future>
++#include <memory>
+ 
+ #ifdef __APPLE__
+ #include <sys/types.h>
+@@ -1277,12 +1281,17 @@ struct ggml_backend_sched {
+     ggml_backend_event_t prefetch_events[GGML_SCHED_MAX_BACKENDS]; // created on first use, NULL if the backend has no events
+     bool                 prefetch_tried [GGML_SCHED_MAX_BACKENDS];
+ 
++    // reads of split outputs from a remote backend that complete in the background, one list per copy
++    struct sched_fill * fills[GGML_SCHED_MAX_COPIES];
++
+     // backends that take host inputs with set_tensor_async, see ggml_backend_dev_caps
+     bool fast_async_host_input[GGML_SCHED_MAX_BACKENDS];
+     struct ggml_tensor * prefetched[GGML_SCHED_MAX_SPLIT_INPUTS];
+     int n_prefetched;
+     int prefetch_split;     // the split that reads the prefetched inputs
+     int prefetch_backend_id; // the backend that copies them
++
++    struct sched_ahead * ahead; // NULL until a callback is set
+ };
+ 
+ #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
+@@ -1531,6 +1540,22 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
+     }
+ }
+ 
++// An RPC backend has no graph_optimize, so the second board runs the nodes in the order of the graph: independent ops do not
++// overlap and split fusion patterns stay split. With GGML_SCHED_OPTIMIZE_RPC=1 a local backend that has one plans the order
++// of the RPC splits (the boards must have the same kind of GPU). It has to happen here, before the allocation.
++static ggml_backend_t ggml_backend_sched_remote_optimizer(ggml_backend_sched_t sched, ggml_backend_t backend) {
++    static const bool enabled = getenv("GGML_SCHED_OPTIMIZE_RPC") != NULL && atoi(getenv("GGML_SCHED_OPTIMIZE_RPC")) != 0;
++    if (!enabled || backend->iface.graph_optimize != NULL || strncmp(ggml_backend_name(backend), "RPC", 3) != 0) {
++        return backend;
++    }
++    for (int i = 0; i < sched->n_backends; i++) {
++        if (sched->backends[i]->iface.graph_optimize != NULL) {
++            return sched->backends[i];
++        }
++    }
++    return backend;
++}
++
+ // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
+ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+     // reset splits
+@@ -2007,7 +2032,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+         struct ggml_backend_sched_split * split = &sched->splits[i];
+         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
+ 
+-        ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
++        ggml_backend_t backend_opt = ggml_backend_sched_remote_optimizer(sched, sched->backends[split->backend_id]);
++        ggml_backend_graph_optimize(backend_opt, &split->graph, &opt_params);
+     }
+ 
+     const auto & alloc_deps = opt_state.alloc_deps;
+@@ -2249,6 +2275,116 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+ }
+ 
+ // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
++// Overlap of a remote (RPC) split with the Vulkan split that reads its output: the output is received directly into the
++// mapped input copy by a background thread, and the Vulkan work is queued right away behind a semaphore that is signaled
++// after the last byte. The calling thread can then prepare and queue the next ubatch on the remote.
++// GGML_SCHED_OVERLAP=0 turns it off.
++typedef void   (*sched_rpc_set_unsynced_t) (bool enable);
++typedef void   (*sched_rpc_get_tensor_cb_t)(ggml_backend_t backend, const ggml_tensor * tensor, void * data, void (*callback)(void *), void * callback_data);
++typedef void * (*sched_vk_fill_begin_t)    (ggml_backend_t backend, ggml_tensor * dst, uint64_t * value);
++typedef void   (*sched_vk_fill_end_t)      (ggml_backend_t backend, uint64_t value);
++
++// GGML_SPIN_MS=N: wait actively for up to N ms before a blocking wait. A core that sleeps between the steps of a reply loses its
++// caches, and the work right after the wait is what the GPU is waiting for. 0 = off.
++static inline int64_t sched_spin_us() {
++    static const int64_t us = getenv("GGML_SPIN_MS") ? 1000 * (int64_t) atoi(getenv("GGML_SPIN_MS")) : 0;
++    return us;
++}
++
++template <typename F>
++static bool sched_spin_until(F && ready) {
++    const int64_t us = sched_spin_us();
++    if (us <= 0) {
++        return false;
++    }
++    const auto t0 = std::chrono::steady_clock::now();
++    while (true) {
++        for (int i = 0; i < 32; ++i) {
++            if (ready()) {
++                return true;
++            }
++#if defined(__x86_64__)
++            for (int k = 0; k < 8; ++k) {
++                __builtin_ia32_pause();
++            }
++#endif
++        }
++        if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(us)) {
++            return false;
++        }
++    }
++}
++
++template <typename T>
++static void sched_wait(T && future) {
++    if (!sched_spin_until([&] { return future.wait_for(std::chrono::seconds(0)) == std::future_status::ready; })) {
++        future.wait();
++    }
++}
++
++struct sched_fill {
++    std::shared_ptr<std::promise<void>> done;
++    ggml_backend_t      backend;
++    sched_vk_fill_end_t end;
++    uint64_t            value;
++    sched_fill        * next;
++};
++
++static constexpr size_t SCHED_FILL_MIN_SIZE = 1024*1024;
++
++static void * sched_backend_proc(ggml_backend_t backend, const char * name) {
++    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++    return dev ? ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), name) : NULL;
++}
++
++static bool sched_overlap_enabled(ggml_backend_sched_t sched) {
++    static const bool enabled = getenv("GGML_SCHED_OVERLAP") == NULL || atoi(getenv("GGML_SCHED_OVERLAP")) != 0;
++    // for A/B tests within one process: off while this file exists
++    static const char * off_file = getenv("GGML_SCHED_OVERLAP_OFF_FILE");
++    return enabled && sched->n_copies > 1 && !(off_file && std::ifstream(off_file).good());
++}
++
++// waits until the last computation that used this copy has delivered its output
++static void sched_fills_wait(ggml_backend_sched_t sched, int copy) {
++    while (sched->fills[copy]) {
++        sched_fill * fill = sched->fills[copy];
++        sched_wait(fill->done->get_future());
++        sched->fills[copy] = fill->next;
++        delete fill;
++    }
++}
++
++static bool sched_fill_async(ggml_backend_sched_t sched, int dst_backend_id, ggml_backend_t src_backend, struct ggml_tensor * src, struct ggml_tensor * dst) {
++    if (!sched_overlap_enabled(sched) || sched->events[dst_backend_id][sched->cur_copy] == NULL ||
++        ggml_nbytes(src) < SCHED_FILL_MIN_SIZE || !ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
++        return false;
++    }
++    ggml_backend_t dst_backend = sched->backends[dst_backend_id];
++    auto get   = (sched_rpc_get_tensor_cb_t) sched_backend_proc(src_backend, "ggml_backend_rpc_get_tensor_cb");
++    auto begin = (sched_vk_fill_begin_t)     sched_backend_proc(dst_backend, "ggml_backend_vk_host_fill_begin");
++    auto end   = (sched_vk_fill_end_t)       sched_backend_proc(dst_backend, "ggml_backend_vk_host_fill_end");
++    if (!get || !begin || !end) {
++        return false;
++    }
++    // the host writes the copy directly, so its last use must be finished
++    ggml_backend_event_synchronize(sched->events[dst_backend_id][sched->cur_copy]);
++
++    uint64_t value;
++    void * data = begin(dst_backend, dst, &value);
++    if (data == NULL) {
++        return false;
++    }
++    sched_fill * fill = new sched_fill { std::make_shared<std::promise<void>>(), dst_backend, end, value, sched->fills[sched->cur_copy] };
++    sched->fills[sched->cur_copy] = fill;
++    get(src_backend, src, data, [](void * p) {
++        sched_fill * f = (sched_fill *) p;
++        f->end(f->backend, f->value);
++        auto done = f->done; // f may be deleted as soon as the value is set
++        done->set_value();
++    }, fill);
++    return true;
++}
++
+ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
+     const int split_backend_id = split->backend_id;
+     ggml_backend_t split_backend = sched->backends[split_backend_id];
+@@ -2286,6 +2422,10 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+         return false;
+     }
+ 
++    if (sched_fill_async(sched, split_backend_id, input_backend, input, input_cpy)) {
++        return false;
++    }
++
+     // wait for the split backend to finish using the input before overwriting it
+     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+@@ -2373,17 +2513,274 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+     }
+ }
+ 
++static bool sched_trace_on() {
++    static const bool on = getenv("GGML_SCHED_TRACE") != NULL;
++    return on;
++}
++#define SCHED_TRACE(...) do { if (sched_trace_on()) { fprintf(stderr, "[trace %10.3f] ", ggml_time_us()/1e3); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
++
++// running ahead, see ggml_backend_sched_set_ahead_callback
++struct sched_ahead {
++    struct output {
++        std::vector<uint8_t> data;
++        std::shared_ptr<std::promise<void>> done = std::make_shared<std::promise<void>>();
++    };
++
++    ggml_backend_sched_ahead_callback callback  = NULL;
++    void                            * user_data = NULL;
++
++    bool in_callback = false; // the remote computes the current graph, its outputs are requested
++    bool pending     = false; // the remote split was computed for a guess that is not used yet
++
++    std::vector<std::vector<uint8_t>>    sent;    // the inputs of the guess, per split input
++    std::vector<std::unique_ptr<output>> outputs; // of the guess, per input of the last split (NULL if local)
++    struct ggml_cgraph * restore = NULL;
++
++    int64_t n_started = 0;
++    int64_t n_used    = 0;
++};
++
++static constexpr int SCHED_AHEAD_SPLIT = 1; // CPU inputs, remote, local
++
++static std::unique_ptr<sched_ahead::output> sched_ahead_request(ggml_backend_t backend, const struct ggml_tensor * tensor) {
++    auto out = std::make_unique<sched_ahead::output>();
++    out->data.resize(ggml_nbytes(tensor));
++    auto get = (sched_rpc_get_tensor_cb_t) sched_backend_proc(backend, "ggml_backend_rpc_get_tensor_cb");
++    get(backend, tensor, out->data.data(), [](void * p) {
++        auto done = ((sched_ahead::output *) p)->done; // the output may be deleted as soon as the value is set
++        done->set_value();
++    }, out.get());
++    return out;
++}
++
++static bool sched_input_needs_copy(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int i) {
++    return !ggml_backend_sched_is_host_weight(split->inputs[i].tensor) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[i]);
++}
++
++static bool sched_is_host_tensor(const struct ggml_tensor * t) {
++    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
++    return buf != NULL && ggml_backend_buffer_is_host(buf);
++}
++
++// the graph has the shape CPU -> remote -> local, and all data that the splits exchange can be set aside
++static bool sched_ahead_possible(ggml_backend_sched_t sched) {
++    if (sched->callback_eval || sched->n_splits != SCHED_AHEAD_SPLIT + 2 || sched->splits[0].n_inputs != 0 ||
++        sched->splits[0].backend_id != sched->n_backends - 1) {
++        return false;
++    }
++    struct ggml_backend_sched_split * remote = &sched->splits[SCHED_AHEAD_SPLIT];
++    struct ggml_backend_sched_split * local  = &sched->splits[SCHED_AHEAD_SPLIT + 1];
++    if (remote->backend_id == local->backend_id || !sched_backend_proc(sched->backends[remote->backend_id], "ggml_backend_rpc_get_tensor_cb")) {
++        return false;
++    }
++    // an input that is not in host memory would be overwritten in place by the guess
++    for (int i = 0; i < sched->n_graph_inputs; i++) {
++        if (!sched_is_host_tensor(sched->graph_inputs[i])) {
++            return false;
++        }
++    }
++    for (int i = 0; i < remote->n_inputs; i++) {
++        struct ggml_tensor * t = remote->inputs[i].tensor;
++        if (ggml_backend_sched_is_host_weight(t) || (sched_input_needs_copy(sched, remote, i) && (!sched_is_host_tensor(t) || !ggml_is_contiguous(t)))) {
++            return false;
++        }
++    }
++    for (int i = 0; i < local->n_inputs; i++) {
++        struct ggml_tensor * t = local->inputs[i].tensor;
++        if (ggml_backend_sched_is_host_weight(t) ||
++            (sched_input_needs_copy(sched, local, i) && (!ggml_is_contiguous(t) || (!sched_is_host_tensor(t) && tensor_backend_id(t) != remote->backend_id)))) {
++            return false;
++        }
++    }
++    return true;
++}
++
++void ggml_backend_sched_ahead_cancel(ggml_backend_sched_t sched) {
++    sched_ahead * ahead = sched->ahead;
++    if (ahead == NULL || !ahead->pending) {
++        return;
++    }
++    ahead->pending = false;
++    for (auto & out : ahead->outputs) {
++        if (out) {
++            sched_wait(out->done->get_future());
++        }
++    }
++    ahead->outputs.clear();
++    ggml_backend_t backend = sched->backends[sched->splits[SCHED_AHEAD_SPLIT].backend_id];
++    // also makes the next write to the remote wait for the computations before it
++    ggml_backend_synchronize(backend);
++    ggml_backend_graph_compute_async(backend, ahead->restore);
++    SCHED_TRACE("  ahead: not used (%lld of %lld used)", (long long) ahead->n_used, (long long) ahead->n_started);
++}
++
++// true if the remote already has the result for these inputs
++static bool sched_ahead_use(ggml_backend_sched_t sched, int split_id) {
++    sched_ahead * ahead = sched->ahead;
++    if (ahead == NULL || !ahead->pending || split_id != SCHED_AHEAD_SPLIT) {
++        return false;
++    }
++    struct ggml_backend_sched_split * split = &sched->splits[split_id];
++    for (int i = 0; i < split->n_inputs; i++) {
++        const struct ggml_tensor * t = split->inputs[i].tensor;
++        if (sched_input_needs_copy(sched, split, i) && memcmp(t->data, ahead->sent[i].data(), ggml_nbytes(t)) != 0) {
++            SCHED_TRACE("  ahead: input %s differs", t->name);
++            ggml_backend_sched_ahead_cancel(sched);
++            return false;
++        }
++    }
++    ahead->pending = false;
++    ahead->n_used++;
++    SCHED_TRACE("  ahead: used (%lld of %lld used)", (long long) ahead->n_used, (long long) ahead->n_started);
++    return true;
++}
++
++static void sched_ahead_set_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int i, const void * data) {
++    struct ggml_tensor * dst = ggml_backend_sched_split_input_copy(sched, split, i);
++    ggml_backend_tensor_set(dst, data, 0, ggml_nbytes(dst));
++}
++
++// copies the inputs of the last split, and lets the callback start the next graph while the remote computes
++// returns false if nothing was done
++static bool sched_ahead_copy_inputs(ggml_backend_sched_t sched, int split_id, bool used) {
++    sched_ahead * ahead = sched->ahead;
++    if (ahead == NULL || split_id != SCHED_AHEAD_SPLIT + 1) {
++        return false;
++    }
++    const bool run_callback = ahead->callback != NULL && ahead->callback(true, ahead->user_data) && sched_ahead_possible(sched);
++    if (!used && !run_callback) {
++        return false;
++    }
++    struct ggml_backend_sched_split * split = &sched->splits[split_id];
++    const int      remote_id = sched->splits[SCHED_AHEAD_SPLIT].backend_id;
++    ggml_backend_t remote    = sched->backends[remote_id];
++    ggml_backend_t local     = sched->backends[split->backend_id];
++
++    std::vector<std::unique_ptr<sched_ahead::output>> outputs;
++    std::vector<std::vector<uint8_t>> inputs(split->n_inputs);
++    if (used) {
++        outputs = std::move(ahead->outputs);
++        ahead->outputs.clear();
++    } else {
++        outputs.resize(split->n_inputs);
++    }
++    for (int i = 0; i < split->n_inputs; i++) {
++        struct ggml_tensor * t = split->inputs[i].tensor;
++        if (!sched_input_needs_copy(sched, split, i)) {
++            continue;
++        }
++        if (sched_is_host_tensor(t)) {
++            inputs[i].assign((const uint8_t *) t->data, (const uint8_t *) t->data + ggml_nbytes(t));
++        } else if (!used) {
++            outputs[i] = sched_ahead_request(remote, t);
++        }
++    }
++
++    if (run_callback) {
++        // may overwrite the graph inputs and the compute buffers of the local backends
++        ahead->in_callback = true;
++        ahead->callback(false, ahead->user_data);
++        ahead->in_callback = false;
++        GGML_ASSERT(ggml_gallocr_can_reuse(sched->galloc) && "the compute buffers were reallocated while running ahead");
++    }
++
++    if (sched->events[split->backend_id][sched->cur_copy] != NULL) {
++        ggml_backend_event_synchronize(sched->events[split->backend_id][sched->cur_copy]);
++    } else {
++        ggml_backend_synchronize(local);
++    }
++    for (int i = 0; i < split->n_inputs; i++) {
++        if (!inputs[i].empty()) {
++            sched_ahead_set_input(sched, split, i, inputs[i].data());
++        }
++    }
++    const int64_t t0 = ggml_time_us();
++    for (int i = 0; i < split->n_inputs; i++) {
++        if (outputs[i]) {
++            sched_wait(outputs[i]->done->get_future());
++            sched_ahead_set_input(sched, split, i, outputs[i]->data.data());
++        }
++    }
++    SCHED_TRACE("  ahead: waited %.2f ms for the remote", (ggml_time_us() - t0)/1e3);
++    return true;
++}
++
++void ggml_backend_sched_set_ahead_callback(ggml_backend_sched_t sched, ggml_backend_sched_ahead_callback callback, void * user_data) {
++    GGML_ASSERT(sched);
++    if (sched->ahead == NULL) {
++        sched->ahead = new sched_ahead;
++    }
++    sched->ahead->callback  = callback;
++    sched->ahead->user_data = user_data;
++}
++
++ggml_backend_t ggml_backend_sched_ahead_backend(ggml_backend_sched_t sched) {
++    return sched->ahead && sched->ahead->in_callback ? sched->backends[sched->splits[SCHED_AHEAD_SPLIT].backend_id] : NULL;
++}
++
++bool ggml_backend_sched_compute_ahead(ggml_backend_sched_t sched, struct ggml_cgraph * snapshot, struct ggml_cgraph * restore) {
++    sched_ahead * ahead = sched->ahead;
++    GGML_ASSERT(ahead && ahead->in_callback && !ahead->pending);
++
++    ggml_backend_t cpu = sched->backends[sched->splits[0].backend_id];
++    if (ggml_backend_graph_compute(cpu, &sched->splits[0].graph) != GGML_STATUS_SUCCESS) {
++        return false;
++    }
++
++    struct ggml_backend_sched_split * split = &sched->splits[SCHED_AHEAD_SPLIT];
++    struct ggml_backend_sched_split * next  = &sched->splits[SCHED_AHEAD_SPLIT + 1];
++    ggml_backend_t remote = sched->backends[split->backend_id];
++
++    for (struct ggml_cgraph * g : { snapshot, restore }) {
++        if (g->uid == 0) {
++            g->uid = ggml_graph_next_uid(); // sent once
++        }
++    }
++    // all of this is queued on the remote behind the current graph and the reads of its outputs
++    ggml_backend_graph_compute_async(remote, snapshot);
++    ahead->sent.assign(split->n_inputs, {});
++    for (int i = 0; i < split->n_inputs; i++) {
++        const struct ggml_tensor * t = split->inputs[i].tensor;
++        if (sched_input_needs_copy(sched, split, i)) {
++            ahead->sent[i].assign((const uint8_t *) t->data, (const uint8_t *) t->data + ggml_nbytes(t));
++            sched_ahead_set_input(sched, split, i, ahead->sent[i].data());
++        }
++    }
++    ggml_backend_graph_compute_async(remote, &split->graph);
++    ahead->outputs.clear();
++    ahead->outputs.resize(next->n_inputs);
++    for (int i = 0; i < next->n_inputs; i++) {
++        const struct ggml_tensor * t = next->inputs[i].tensor;
++        if (sched_input_needs_copy(sched, next, i) && !sched_is_host_tensor(t)) {
++            ahead->outputs[i] = sched_ahead_request(remote, t);
++        }
++    }
++    ahead->restore = restore;
++    ahead->pending = true;
++    ahead->n_started++;
++    SCHED_TRACE("  ahead: started");
++    return true;
++}
++
+ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
++    SCHED_TRACE("graph begin nodes=%d splits=%d copy=%d/%d", sched->graph.n_nodes, sched->n_splits, sched->cur_copy, sched->n_copies);
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
+     int prev_backend_id = -1;
++    bool ahead_used = false;
+ 
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
+ 
++        if (sched_ahead_use(sched, split_id)) {
++            ahead_used = true;
++            prev_backend_id = split_backend_id;
++            continue;
++        }
++
+         // ensure the previous split's async work has completed before we start
+         // this split, the allocator may have reused buffer regions across splits
+         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
+@@ -2397,12 +2794,28 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         // copy the input tensors to the split backend
+         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+         bool host_read_pending = false;
+-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
++        sched_rpc_set_unsynced_t set_unsynced = sched_overlap_enabled(sched) ?
++            (sched_rpc_set_unsynced_t) sched_backend_proc(split_backend, "ggml_backend_rpc_set_unsynced") : NULL;
++        if (set_unsynced) {
++            // nothing on the remote uses the inputs of this copy after this, so they can be written while it computes
++            sched_fills_wait(sched, sched->cur_copy);
++            set_unsynced(true);
++        }
++        const bool inputs_done = sched_ahead_copy_inputs(sched, split_id, ahead_used);
++        for (int input_id = 0; input_id < split->n_inputs && !inputs_done; input_id++) {
+             struct ggml_tensor * input = split->inputs[input_id].tensor;
+             if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
++                const int64_t t0 = ggml_time_us();
+                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
++                const int64_t t1 = ggml_time_us();
++                if (t1 - t0 > 300 || ggml_nbytes(input) > 16384) {
++                    SCHED_TRACE("  split %d %s input %s %.1f KB took %.2f ms", split_id, ggml_backend_name(split_backend), input->name, ggml_nbytes(input)/1024.0, (t1-t0)/1e3);
++                }
+             }
+         }
++        if (set_unsynced) {
++            set_unsynced(false);
++        }
+         // the host data of async copies can be overwritten by later splits or by the user after this function returns
+         if (host_read_pending) {
+             ggml_backend_synchronize(split_backend);
+@@ -2418,7 +2831,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         }
+ 
+         if (!sched->callback_eval) {
++            const int64_t t0 = ggml_time_us();
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
++            SCHED_TRACE("  split %d %s compute submit took %.2f ms (%d nodes)", split_id, ggml_backend_name(split_backend), (ggml_time_us()-t0)/1e3, split->graph.n_nodes);
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+             }
+@@ -2598,6 +3013,11 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+     if (sched == NULL) {
+         return;
+     }
++    for (int c = 0; c < sched->n_copies; c++) {
++        sched_fills_wait(sched, c);
++    }
++    ggml_backend_sched_ahead_cancel(sched);
++    delete sched->ahead;
+     for (int b = 0; b < sched->n_backends; b++) {
+         for (int c = 0; c < sched->n_copies; c++) {
+             ggml_backend_event_free(sched->events[b][c]);
+@@ -2627,6 +3047,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+ 
+ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
++    ggml_backend_sched_ahead_cancel(sched);
+     // reset state for the next run
+     if (!sched->is_reset) {
+         ggml_hash_set_reset(&sched->hash_set);
+@@ -2739,9 +3160,17 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
+ 
+ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
++    const int64_t t0 = ggml_time_us();
+     for (int i = 0; i < sched->n_backends; i++) {
++        // the results of the current graph do not depend on what the remote computes ahead
++        if (sched->ahead && (sched->ahead->pending || sched->ahead->in_callback) && i == sched->splits[SCHED_AHEAD_SPLIT].backend_id) {
++            continue;
++        }
+         ggml_backend_synchronize(sched->backends[i]);
+     }
++    if (ggml_time_us() - t0 > 100) {
++        SCHED_TRACE("sched sync waited %.2f ms", (ggml_time_us() - t0)/1e3);
++    }
+     if (!sched->is_alloc) {
+         // if the graph is not already allocated, always use copy 0 after a synchronization
+         // this ensures that during generation the same copy is used every time,
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index 3b110be4e..e8b286e67 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -5,6 +5,7 @@
+ #include "transport.h"
+ #include "log.h"
+ 
++#include <deque>
+ #include <array>
+ #include <chrono>
+ #include <cinttypes>
+@@ -299,6 +300,80 @@ struct rpc_msg_set_tensor_req {
+     uint64_t   offset;
+ };
+ 
++// rpc_msg_set_tensor_req.cache_flag bits
++enum rpc_set_tensor_flags : uint8_t {
++    RPC_SET_TENSOR_CACHE    = 1, // store the data in the file cache
++    RPC_SET_TENSOR_UNSYNCED = 2, // the client guarantees that no computation in flight uses the region
++    RPC_SET_TENSOR_PACKED   = 4, // the data is a rpc_packed_hdr and a list of ops
++};
++
++// Scheduler inputs that describe the KV cache (cell lists, masks) grow with the context, but between two steps only a
++// few entries change, and a mask is runs of two values. They are sent as ops over 32-bit words: words that equal the
++// previous data of the same slot, words of one value, and literal words.
++struct rpc_packed_hdr {
++    uint64_t size; // unpacked bytes
++    uint32_t slot; // both sides keep the last data of a slot, RPC_PACKED_NO_SLOT: do not keep it
++    uint32_t pad;
++};
++
++static constexpr uint32_t RPC_PACKED_NO_SLOT   = UINT32_MAX;
++static constexpr uint32_t RPC_PACKED_MAX_SLOTS = 64;
++static constexpr size_t   RPC_PACKED_MIN_SIZE  = 1024;
++static constexpr size_t   RPC_PACKED_MAX_SLOT  = 1024*1024;
++static constexpr uint32_t RPC_PACKED_MIN_RUN   = 4;
++static constexpr uint32_t RPC_PACKED_LEN_MASK  = (1u << 30) - 1;
++
++// op = type << 30 | number of words
++enum rpc_packed_op : uint32_t {
++    RPC_PACKED_KEEP    = 0, // from the slot
++    RPC_PACKED_FILL    = 1, // followed by the value
++    RPC_PACKED_LITERAL = 2, // followed by the words
++};
++
++// appends the ops to out, returns false once they take more than max_words
++static bool rpc_pack(const uint32_t * cur, size_t n, const uint32_t * prev, size_t n_prev, std::vector<uint32_t> & out, size_t max_words) {
++    size_t lit = 0; // start of the pending literal
++    auto flush = [&](size_t end) {
++        if (end > lit) {
++            out.push_back(((uint32_t) RPC_PACKED_LITERAL << 30) | (uint32_t) (end - lit));
++            out.insert(out.end(), cur + lit, cur + end);
++        }
++    };
++    for (size_t i = 0; i < n; ) {
++        size_t keep = i;
++        while (keep < n_prev && keep < n && cur[keep] == prev[keep]) {
++            keep++;
++        }
++        size_t fill = i + 1;
++        if (keep < n) {
++            while (fill < n && cur[fill] == cur[i]) {
++                fill++;
++            }
++        }
++        const size_t end = std::max(keep, fill);
++        if (end - i < RPC_PACKED_MIN_RUN) {
++            i++;
++            if (out.size() + (i - lit) > max_words) {
++                return false;
++            }
++            continue;
++        }
++        flush(i);
++        if (keep >= fill) {
++            out.push_back(((uint32_t) RPC_PACKED_KEEP << 30) | (uint32_t) (end - i));
++        } else {
++            out.push_back(((uint32_t) RPC_PACKED_FILL << 30) | (uint32_t) (end - i));
++            out.push_back(cur[i]);
++        }
++        i = lit = end;
++        if (out.size() > max_words) {
++            return false;
++        }
++    }
++    flush(n);
++    return out.size() <= max_words;
++}
++
+ // GRAPH_COMPUTE header, followed by the node ids and the tensors
+ struct rpc_msg_graph_compute_req {
+     uint32_t device;
+@@ -574,6 +649,44 @@ static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input,
+ // with busy spinning on, the dispatcher still blocks on its queue after this long without commands
+ static constexpr auto RPC_BUSY_SPIN_IDLE_TIME = std::chrono::milliseconds(100);
+ 
++// GGML_SPIN_MS=N: wait actively for up to N ms before a blocking wait. A core that sleeps between the steps of a reply loses its
++// caches, and the work right after the wait is what the GPU is waiting for. 0 = off.
++static inline int64_t rpc_spin_us() {
++    static const int64_t us = getenv("GGML_SPIN_MS") ? 1000 * (int64_t) atoi(getenv("GGML_SPIN_MS")) : 0;
++    return us;
++}
++
++template <typename F>
++static bool rpc_spin_until(F && ready) {
++    const int64_t us = rpc_spin_us();
++    if (us <= 0) {
++        return false;
++    }
++    const auto t0 = std::chrono::steady_clock::now();
++    while (true) {
++        for (int i = 0; i < 32; ++i) {
++            if (ready()) {
++                return true;
++            }
++#if defined(__x86_64__)
++            for (int k = 0; k < 8; ++k) {
++                __builtin_ia32_pause();
++            }
++#endif
++        }
++        if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(us)) {
++            return false;
++        }
++    }
++}
++
++template <typename T>
++static void rpc_wait(T && future) {
++    if (!rpc_spin_until([&] { return future.wait_for(std::chrono::seconds(0)) == std::future_status::ready; })) {
++        future.wait();
++    }
++}
++
+ static inline void rpc_cpu_relax() {
+ #if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+     __asm__ volatile("yield" ::: "memory");
+@@ -621,11 +734,13 @@ public:
+             return false;
+         }
+         queue.push(value);
++        n_queued.fetch_add(1, std::memory_order_release);
+         cvar.notify_all();
+         return true;
+     }
+ 
+     bool pop(T* out) {
++        rpc_spin_until([this] { return n_queued.load(std::memory_order_acquire) > 0; });
+         std::unique_lock<std::mutex> lock(mutex);
+         cvar.wait(lock, [this] { return !queue.empty() || interrupted; });
+         if (interrupted) {
+@@ -633,6 +748,7 @@ public:
+         }
+         *out = queue.front();
+         queue.pop();
++        n_queued.fetch_sub(1);
+         return true;
+     }
+ 
+@@ -643,6 +759,7 @@ public:
+         }
+         *out = queue.front();
+         queue.pop();
++        n_queued.fetch_sub(1);
+         return true;
+     }
+ 
+@@ -655,6 +772,7 @@ public:
+ 
+ private:
+     bool interrupted = false;
++    std::atomic<int> n_queued { 0 };
+     std::queue<T> queue;
+     std::mutex mutex;
+     std::condition_variable cvar;
+@@ -703,6 +821,10 @@ public:
+     void event_synchronize(ggml_backend_event_t event);
+     void event_record(ggml_backend_event_t event);
+     void synchronize();
++    void get_tensor_cb(std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size, void (*callback)(void *), void * callback_data);
++    void recv_work();
++    bool take_need_sync() { return need_sync.exchange(false); }
++    bool set_tensor_packed(const rpc_tensor & wire, uint8_t flags, const void * data, uint64_t offset, size_t size);
+     void busy_spin_acquire();
+     void busy_spin_release();
+     void graph_compute(uint32_t device, const ggml_cgraph * cgraph);
+@@ -724,6 +846,9 @@ private:
+         size_t                        output_size;
+         const void                  * payload      = nullptr;
+         size_t                        payload_size = 0;
++        void                       (* callback)(void *) = nullptr; // called on the receiver thread once output is written
++        void                        * callback_data = nullptr;
++        bool                          is_sync       = false;   // from synchronize()
+         std::promise<void>            completion;
+     };
+     using rpc_msg_ptr   = std::shared_ptr<rpc_msg>;
+@@ -740,6 +865,20 @@ private:
+     rpc_msg_queue queue;
+     socket_ptr    sock;
+ 
++    // responses that are read by the receiver thread, so that later commands can be sent while they are in flight
++    rpc_msg_queue    recv_queue;
++    std::atomic_uint recv_pending = 0;
++    std::atomic_uint recv_pending_plain = 0; // the ones without a callback, only these are waited for in synchronize()
++    std::thread      recv_thread;
++    std::atomic_bool need_sync = true; // the next unsynced write must wait for the server's device
++
++    struct packed_slot {
++        uint32_t              id;
++        std::vector<uint32_t> data;
++    };
++    std::mutex                                   packed_mutex;
++    std::unordered_map<std::string, packed_slot> packed_slots; // by input name
++
+     rpc_dispatcher_flags flags = {};
+ 
+     std::atomic_uint busy_spin_users = 0;
+@@ -763,7 +902,7 @@ void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, s
+     msg->payload_size = payload_size;
+     GGML_ASSERT(queue.push(msg));
+     auto future = msg->completion.get_future();
+-    future.wait();
++    rpc_wait(future);
+ }
+ 
+ void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size) {
+@@ -795,7 +934,7 @@ void rpc_dispatcher::event_free(ggml_backend_event_t event) {
+ 
+ void rpc_dispatcher::event_synchronize(ggml_backend_event_t event) {
+     rpc_event * ev = (rpc_event *)event->context;
+-    ev->sf.wait();
++    rpc_wait(ev->sf);
+ }
+ 
+ void rpc_dispatcher::event_record(ggml_backend_event_t event) {
+@@ -806,12 +945,87 @@ void rpc_dispatcher::event_record(ggml_backend_event_t event) {
+     GGML_ASSERT(queue.push(ev->msg));
+ }
+ 
++void rpc_dispatcher::get_tensor_cb(std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size, void (*callback)(void *), void * callback_data) {
++    auto msg = std::make_shared<rpc_msg>();
++    msg->cmd = RPC_CMD_GET_TENSOR;
++    msg->input = std::move(input);
++    msg->input_size = input_size;
++    msg->output = output;
++    msg->output_size = output_size;
++    msg->callback = callback;
++    msg->callback_data = callback_data;
++    GGML_ASSERT(queue.push(msg));
++}
++
++void rpc_dispatcher::recv_work() {
++    rpc_msg_ptr msg;
++    while (recv_queue.pop(&msg)) {
++        if (msg->output) {
++            uint64_t out_size = 0;
++            bool status = sock->recv_data(&out_size, sizeof(out_size)) && out_size == msg->output_size &&
++                          sock->recv_data(msg->output, msg->output_size);
++            RPC_STATUS_ASSERT(status);
++        }
++        if (msg->callback) {
++            msg->callback(msg->callback_data);
++        }
++        if (!msg->callback) {
++            recv_pending_plain.fetch_sub(1);
++        }
++        msg->completion.set_value();
++        msg.reset();
++        recv_pending.fetch_sub(1);
++    }
++}
++
++// Sends the data packed if that is worth it, returns false if not. The server keeps the same slot data as this side
++// because both see the messages in the same order.
++bool rpc_dispatcher::set_tensor_packed(const rpc_tensor & wire, uint8_t flags, const void * data, uint64_t offset, size_t size) {
++    if (size < RPC_PACKED_MIN_SIZE || size % 4 != 0 || size/4 > RPC_PACKED_LEN_MASK) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(packed_mutex);
++
++    packed_slot * slot = nullptr;
++    if (size <= RPC_PACKED_MAX_SLOT) {
++        // the scheduler names its input copies <backend>#<name>#<copy>, the copies share a slot
++        std::string name(wire.name, strnlen(wire.name, sizeof(wire.name)));
++        name.resize(std::min(name.size(), name.rfind('#')));
++        auto it = packed_slots.find(name);
++        if (it == packed_slots.end() && packed_slots.size() < RPC_PACKED_MAX_SLOTS) {
++            it = packed_slots.emplace(name, packed_slot{ (uint32_t) packed_slots.size(), {} }).first;
++        }
++        slot = it == packed_slots.end() ? nullptr : &it->second;
++    }
++
++    const uint32_t * cur = (const uint32_t *) data;
++    const size_t     n   = size/4;
++    std::vector<uint32_t> ops;
++    // data that does not shrink is still sent as one literal if the next one can refer to it
++    const size_t max_words = slot ? SIZE_MAX : n/2;
++    if (!rpc_pack(cur, n, slot ? slot->data.data() : nullptr, slot ? slot->data.size() : 0, ops, max_words)) {
++        return false;
++    }
++    if (slot) {
++        slot->data.assign(cur, cur + n);
++    }
++
++    rpc_writer writer(sizeof(rpc_msg_set_tensor_req) + sizeof(rpc_packed_hdr) + ops.size()*4);
++    writer.write(rpc_msg_set_tensor_req{ wire, (uint8_t) (flags | RPC_SET_TENSOR_PACKED), offset });
++    writer.write(rpc_packed_hdr{ size, slot ? slot->id : RPC_PACKED_NO_SLOT, 0 });
++    writer.write_bytes(ops.data(), ops.size()*4);
++    send_async(RPC_CMD_SET_TENSOR, writer.data(), writer.size());
++    return true;
++}
++
+ void rpc_dispatcher::synchronize() {
++    need_sync = true;
+     // to ensure all messages are processed, submit dummy message and wait for it to complete
+     auto msg = std::make_shared<rpc_msg>();
+     msg->cmd = RPC_CMD_NONE;
++    msg->is_sync = true;
+     GGML_ASSERT(queue.push(msg));
+-    msg->completion.get_future().wait();
++    rpc_wait(msg->completion.get_future());
+ }
+ 
+ void rpc_dispatcher::busy_spin_acquire() {
+@@ -846,6 +1060,7 @@ bool rpc_dispatcher::start(const std::string & endpoint) {
+     }
+     LOG_DBG("[%s] connected to %s\n", __func__, endpoint.c_str());
+     running = true;
++    recv_thread = std::thread([this] { recv_work(); });
+     thread = std::thread(rpc_dispatcher_trampoline, this);
+     return true;
+ }
+@@ -870,7 +1085,18 @@ void rpc_dispatcher::work() {
+                      rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
+             const bool trace = rpc_log_debug_level() >= 3;
+             const auto t0 = std::chrono::steady_clock::now();
+-            if (msg_ptr->output) {
++            if (msg_ptr->output && (msg_ptr->callback || recv_pending.load() != 0)) {
++                // responses arrive in order, so once one is left to the receiver thread, it reads the following ones too
++                bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size);
++                RPC_STATUS_ASSERT(status);
++                recv_pending.fetch_add(1);
++                if (!msg_ptr->callback) {
++                    recv_pending_plain.fetch_add(1);
++                }
++                GGML_ASSERT(recv_queue.push(msg_ptr));
++                last_cmd = std::chrono::steady_clock::now();
++                continue;
++            } else if (msg_ptr->output) {
+                 bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
+                 RPC_STATUS_ASSERT(status);
+             } else {
+@@ -883,6 +1109,15 @@ void rpc_dispatcher::work() {
+             }
+         } else {
+             LOG_DBG3("[%s] sync barrier\n", __func__);
++            // a read with a callback reports its own completion
++            if (recv_pending.load() != 0 && (!msg_ptr->is_sync || recv_pending_plain.load() != 0)) {
++                // complete after the responses that are still in flight
++                recv_pending.fetch_add(1);
++                recv_pending_plain.fetch_add(1);
++                GGML_ASSERT(recv_queue.push(msg_ptr));
++                last_cmd = std::chrono::steady_clock::now();
++                continue;
++            }
+         }
+         msg_ptr->completion.set_value();
+         last_cmd = std::chrono::steady_clock::now();
+@@ -892,10 +1127,14 @@ void rpc_dispatcher::work() {
+ rpc_dispatcher::~rpc_dispatcher() {
+     running = false;
+     queue.interrupt();
+-    sock = nullptr;
++    recv_queue.interrupt();
+     if (thread.joinable()) {
+         thread.join();
+     }
++    if (recv_thread.joinable()) {
++        recv_thread.join();
++    }
++    sock = nullptr;
+ }
+ 
+ static std::shared_ptr<rpc_dispatcher> get_dispatcher(const std::string & endpoint) {
+@@ -1048,6 +1287,38 @@ static bool rpc_set_tensor_from_cache(rpc_dispatcher & dispatcher, const ggml_te
+     return response.result != 0;
+ }
+ 
++// set by the scheduler around input copies that go to an unused pipeline copy
++static thread_local bool rpc_unsynced_writes = false;
++
++static bool rpc_packed_enabled() {
++    static const char * env  = getenv("GGML_RPC_PACKED");
++    static const bool   on   = env == nullptr || atoi(env) != 0;
++    // LC-TOGGLE-BEGIN (development only)
++    static const char * file = getenv("GGML_VK_LC_OFF_FILE");
++    if (file) {
++        static int64_t t_last = 0;
++        static bool    off    = false;
++        const int64_t  now    = ggml_time_us();
++        if (now - t_last > 20000) {
++            t_last = now;
++            char buf[32] = {};
++            if (FILE * f = fopen(file, "r")) {
++                size_t n = fread(buf, 1, sizeof(buf) - 1, f);
++                buf[n] = 0;
++                fclose(f);
++            }
++            off = strchr(buf, 'n') != nullptr;
++        }
++        return on && !off;
++    }
++    // LC-TOGGLE-END
++    return on;
++}
++
++static void ggml_backend_rpc_set_unsynced(bool enable) {
++    rpc_unsynced_writes = enable;
++}
++
+ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
+     const rpc_tensor wire = serialize_tensor(tensor);
+@@ -1057,6 +1328,13 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
+     if (rpc_set_tensor_from_cache(*ctx->dispatcher, tensor, wire, data, offset, size, cache_flag)) {
+         return;
+     }
++    if (rpc_unsynced_writes && cache_flag == 0 && !ctx->dispatcher->take_need_sync()) {
++        cache_flag = RPC_SET_TENSOR_UNSYNCED;
++    }
++    if (rpc_unsynced_writes && (cache_flag & RPC_SET_TENSOR_CACHE) == 0 && rpc_packed_enabled() &&
++        ctx->dispatcher->set_tensor_packed(wire, cache_flag, data, offset, size)) {
++        return;
++    }
+     // | rpc_msg_set_tensor_req | data (size bytes) |
+     auto request = std::make_shared<rpc_msg_set_tensor_req>(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
+     ctx->dispatcher->send(RPC_CMD_SET_TENSOR, request, sizeof(*request), data, size, nullptr, 0);
+@@ -1310,6 +1588,16 @@ static void ggml_backend_rpc_get_tensor_async(ggml_backend_t backend, const ggml
+     ctx->dispatcher->send_async(RPC_CMD_GET_TENSOR, request, sizeof(*request), data, size);
+ }
+ 
++// reads a tensor without blocking later commands; the callback runs on another thread once data is written
++static void ggml_backend_rpc_get_tensor_cb(ggml_backend_t backend, const ggml_tensor * tensor, void * data, void (*callback)(void *), void * callback_data) {
++    ggml_backend_rpc_context * ctx = (ggml_backend_rpc_context *)backend->context;
++    auto request = std::make_shared<rpc_msg_get_tensor_req>();
++    request->tensor = serialize_tensor(tensor);
++    request->offset = 0;
++    request->size   = ggml_nbytes(tensor);
++    ctx->dispatcher->get_tensor_cb(request, sizeof(*request), data, ggml_nbytes(tensor), callback, callback_data);
++}
++
+ static void ggml_backend_rpc_synchronize(ggml_backend_t backend) {
+     ggml_backend_rpc_context * rpc_ctx = (ggml_backend_rpc_context *)backend->context;
+     rpc_ctx->dispatcher->synchronize();
+@@ -1656,6 +1944,13 @@ public:
+     bool supports_op(const rpc_msg_supports_op_req & request, rpc_msg_supports_op_rsp & response);
+     bool get_device_memory(const rpc_msg_get_device_memory_req & request, rpc_msg_get_device_memory_rsp & response);
+ 
++    // Large reads are copied on the device after the computations queued before them and sent by another thread,
++    // so that the next graph can be received and queued in the meantime. Returns false if not possible.
++    bool get_tensor_async(const socket_ptr & sock, const rpc_msg_get_tensor_req & request);
++    // waits until all responses of get_tensor_async are sent, required before anything else is sent
++    void drain_sender();
++    void stop_sender();
++
+     struct stored_graph {
+         std::vector<uint8_t>   buffer;
+         ggml_cgraph          * graph;
+@@ -1712,6 +2007,28 @@ private:
+     // computed graphs cached per backend, keyed by uid
+     std::vector<std::unordered_map<uint64_t, stored_graph>> stored_graphs;
+     std::vector<comm_state> comm_states;
++    struct async_get {
++        ggml_backend_buffer_ptr buf;
++        ggml_backend_event_ptr  ev;
++        ggml_backend_t          backend = nullptr;
++        size_t                  size    = 0;
++        bool                    busy    = false; // guarded by send_mutex
++    };
++    static constexpr size_t ASYNC_GET_MIN_SIZE = 1024*1024;
++    std::array<async_get, 3> async_gets;
++    size_t                   async_get_next = 0;
++    std::deque<async_get *>  send_queue;
++    std::mutex               send_mutex;
++    std::condition_variable  send_cv;
++    std::atomic<int>         n_send_queued { 0 };
++    std::thread              send_thread;
++    bool                     send_stop = false;
++
++    bool set_tensor_unpack(ggml_tensor * tensor, uint64_t offset, const rpc_packed_hdr & hdr);
++    std::vector<uint32_t>              packed_ops;
++    std::vector<uint32_t>              packed_buf;
++    std::vector<std::vector<uint32_t>> packed_slots; // last data of each slot, see rpc_dispatcher::set_tensor_packed
++
+     // SET_TENSOR data is received in chunks through this buffer
+     std::vector<uint8_t> set_tensor_buf;
+     ggml_context_ptr req_ctx;
+@@ -2088,16 +2405,86 @@ ggml_tensor * rpc_server::deserialize_op(struct ggml_context * ctx, const rpc_te
+     return result;
+ }
+ 
++// writes packed_ops to the tensor
++bool rpc_server::set_tensor_unpack(ggml_tensor * tensor, uint64_t offset, const rpc_packed_hdr & hdr) {
++    const bool has_slot = hdr.slot != RPC_PACKED_NO_SLOT;
++    if (has_slot && (hdr.slot >= RPC_PACKED_MAX_SLOTS || hdr.size > RPC_PACKED_MAX_SLOT)) {
++        return false;
++    }
++    if (has_slot && packed_slots.size() <= hdr.slot) {
++        packed_slots.resize(hdr.slot + 1);
++    }
++    const size_t n     = hdr.size/4;
++    // slot data is unpacked in place, larger data in chunks
++    const size_t chunk = has_slot ? n : std::min<size_t>(n, 4*1024*1024);
++    std::vector<uint32_t> & buf = has_slot ? packed_slots[hdr.slot] : packed_buf;
++    const size_t n_keep = has_slot ? buf.size() : 0; // words that KEEP may refer to
++    if (has_slot || buf.size() < chunk) {
++        buf.resize(chunk);
++    }
++
++    size_t done = 0; // words written to the tensor
++    size_t fill = 0; // words in buf
++    for (size_t i = 0; i < packed_ops.size(); ) {
++        const uint32_t type = packed_ops[i] >> 30;
++        size_t         len  = packed_ops[i] & RPC_PACKED_LEN_MASK;
++        i++;
++        const size_t n_arg = type == RPC_PACKED_FILL ? 1 : type == RPC_PACKED_LITERAL ? len : 0;
++        if (type > RPC_PACKED_LITERAL || len > n - done - fill || n_arg > packed_ops.size() - i ||
++            (type == RPC_PACKED_KEEP && done + fill + len > n_keep)) {
++            return false;
++        }
++        const uint32_t * arg = packed_ops.data() + i;
++        i += n_arg;
++        while (len > 0) {
++            const size_t m = std::min(len, chunk - fill);
++            if (type == RPC_PACKED_FILL) {
++                std::fill_n(buf.data() + fill, m, arg[0]);
++            } else if (type == RPC_PACKED_LITERAL) {
++                memcpy(buf.data() + fill, arg, m*4);
++                arg += m;
++            }
++            fill += m;
++            len  -= m;
++            if (fill == chunk) {
++                ggml_backend_tensor_set(tensor, buf.data(), offset + done*4, fill*4);
++                done += fill;
++                fill  = 0;
++            }
++        }
++    }
++    if (fill > 0) {
++        ggml_backend_tensor_set(tensor, buf.data(), offset + done*4, fill*4);
++        done += fill;
++    }
++    return done == n;
++}
++
+ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
+-    sync_all_backends();
+     // | rpc_msg_set_tensor_req | data (size bytes) |
+     rpc_msg_set_tensor_req request;
+     if (input_size < sizeof(request) || !sock->recv_data(&request, sizeof(request))) {
+         return false;
+     }
+-    const uint8_t  cache_flag = request.cache_flag;
++    if ((request.cache_flag & RPC_SET_TENSOR_UNSYNCED) == 0) {
++        sync_all_backends();
++    }
++    const bool     cache_flag = (request.cache_flag & RPC_SET_TENSOR_CACHE) != 0;
++    const bool     packed     = (request.cache_flag & RPC_SET_TENSOR_PACKED) != 0;
+     const uint64_t offset     = request.offset;
+-    const size_t   size       = input_size - sizeof(request);
++    size_t         size       = input_size - sizeof(request);
++
++    rpc_packed_hdr hdr = {};
++    if (packed) {
++        if (size < sizeof(hdr) || !sock->recv_data(&hdr, sizeof(hdr))) {
++            return false;
++        }
++        packed_ops.resize((size - sizeof(hdr))/4);
++        if ((size - sizeof(hdr)) % 4 != 0 || hdr.size % 4 != 0 || !sock->recv_data(packed_ops.data(), packed_ops.size()*4)) {
++            return false;
++        }
++        size = hdr.size;
++    }
+ 
+     ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
+     if (!rpc_check_region(__func__, tensor, offset, size)) {
+@@ -2107,6 +2494,10 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
+             __func__, rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, offset,
+             rpc_log_format_size(size).c_str());
+ 
++    if (packed) {
++        return set_tensor_unpack(tensor, offset, hdr);
++    }
++
+     if (cache_dir && cache_flag) {
+         // the whole data is needed to compute the hash
+         std::vector<uint8_t> data(size);
+@@ -2393,6 +2784,105 @@ bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
+     return true;
+ }
+ 
++typedef void (*rpc_vk_event_wait_host_t)(ggml_backend_event_t event);
++
++bool rpc_server::get_tensor_async(const socket_ptr & sock, const rpc_msg_get_tensor_req & request) {
++    static const bool disabled = getenv("GGML_RPC_ASYNC_GET") != nullptr && atoi(getenv("GGML_RPC_ASYNC_GET")) == 0;
++    if (disabled || request.size < ASYNC_GET_MIN_SIZE) {
++        return false;
++    }
++    ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
++    if (!rpc_check_region(__func__, tensor, request.offset, request.size)) {
++        return false;
++    }
++    ggml_backend_t backend = nullptr;
++    for (ggml_backend_t b : backends) {
++        if (ggml_backend_get_default_buffer_type(b) == ggml_backend_buffer_get_type(tensor->buffer)) {
++            backend = b;
++        }
++    }
++    if (backend == nullptr || backend->iface.get_tensor_async == nullptr) {
++        return false;
++    }
++    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++    auto wait_host = (rpc_vk_event_wait_host_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_vk_event_wait_host");
++    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
++    if (wait_host == nullptr || host_buft == nullptr) {
++        return false;
++    }
++
++    async_get & get = async_gets[async_get_next];
++    {
++        std::unique_lock<std::mutex> lock(send_mutex);
++        send_cv.wait(lock, [&] { return !get.busy; });
++    }
++    if (!get.ev) {
++        get.ev.reset(ggml_backend_event_new(dev));
++        if (!get.ev) {
++            return false;
++        }
++    } else {
++        ggml_backend_event_synchronize(get.ev.get()); // already signaled, releases its command buffer
++    }
++    if (!get.buf || ggml_backend_buffer_get_size(get.buf.get()) < request.size) {
++        get.buf.reset(ggml_backend_buft_alloc_buffer(host_buft, request.size));
++        if (!get.buf) {
++            return false;
++        }
++    }
++    ggml_backend_tensor_get_async(backend, tensor, ggml_backend_buffer_get_base(get.buf.get()), request.offset, request.size);
++    ggml_backend_event_record(get.ev.get(), backend);
++    get.size = request.size;
++    async_get_next = (async_get_next + 1) % async_gets.size();
++
++    std::lock_guard<std::mutex> lock(send_mutex);
++    get.busy = true;
++    send_queue.push_back(&get);
++    n_send_queued.fetch_add(1, std::memory_order_release);
++    if (!send_thread.joinable()) {
++        send_thread = std::thread([this, sock, wait_host] {
++            std::unique_lock<std::mutex> lock(send_mutex);
++            while (true) {
++                lock.unlock();
++                rpc_spin_until([&] { return n_send_queued.load(std::memory_order_acquire) > 0; });
++                lock.lock();
++                send_cv.wait(lock, [&] { return send_stop || !send_queue.empty(); });
++                if (send_queue.empty()) {
++                    return;
++                }
++                async_get * cur = send_queue.front();
++                lock.unlock();
++                wait_host(cur->ev.get());
++                // on failure the peer is gone and the receiving side of the connection ends the session
++                send_msg(sock, ggml_backend_buffer_get_base(cur->buf.get()), cur->size);
++                lock.lock();
++                send_queue.pop_front();
++                n_send_queued.fetch_sub(1);
++                cur->busy = false;
++                send_cv.notify_all();
++            }
++        });
++    }
++    send_cv.notify_all();
++    return true;
++}
++
++void rpc_server::drain_sender() {
++    std::unique_lock<std::mutex> lock(send_mutex);
++    send_cv.wait(lock, [&] { return send_queue.empty(); });
++}
++
++void rpc_server::stop_sender() {
++    {
++        std::lock_guard<std::mutex> lock(send_mutex);
++        send_stop = true;
++    }
++    send_cv.notify_all();
++    if (send_thread.joinable()) {
++        send_thread.join();
++    }
++}
++
+ // graph compute is asynchronous; commands that read or write buffer data synchronize first
+ void rpc_server::sync_all_backends() {
+     for (ggml_backend_t backend : backends) {
+@@ -2743,6 +3233,7 @@ rpc_server::~rpc_server() {
+     // Wait for outstanding work. Destroying a communicator while its kernels are still running
+     // is unsafe.
+     sync_all_backends();
++    stop_sender();
+ 
+     // Free any communicator still open. A client can disconnect without sending COMM_FREE.
+     for (uint32_t dev_id = 0; dev_id < comm_states.size(); dev_id++) {
+@@ -2831,6 +3322,11 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
+         }
+         LOG_DBG2("[%s] %s\n", __func__, rpc_cmd_name((enum rpc_cmd)cmd));
+         bool ok = false;
++        // responses must not overtake or interleave with the ones the sender thread is still sending
++        if (cmd != RPC_CMD_SET_TENSOR && cmd != RPC_CMD_SET_TENSOR_2D && cmd != RPC_CMD_GRAPH_COMPUTE &&
++            cmd != RPC_CMD_GRAPH_RECOMPUTE && cmd != RPC_CMD_GET_TENSOR) {
++            server.drain_sender();
++        }
+         try {
+             switch (cmd) {
+                 case RPC_CMD_DEVICE_COUNT: {
+@@ -2863,7 +3359,16 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
+                 case RPC_CMD_INIT_TENSOR:       ok = rpc_serve<RPC_CMD_INIT_TENSOR>      (sock, server, &rpc_server::init_tensor);       break;
+                 case RPC_CMD_MEMSET_TENSOR:     ok = rpc_serve<RPC_CMD_MEMSET_TENSOR>    (sock, server, &rpc_server::memset_tensor);     break;
+                 case RPC_CMD_SET_TENSOR_HASH:   ok = rpc_serve<RPC_CMD_SET_TENSOR_HASH>  (sock, server, &rpc_server::set_tensor_hash);   break;
+-                case RPC_CMD_GET_TENSOR:        ok = rpc_serve<RPC_CMD_GET_TENSOR>       (sock, server, &rpc_server::get_tensor);        break;
++                case RPC_CMD_GET_TENSOR: {
++                    rpc_msg_get_tensor_req request;
++                    ok = recv_msg(sock, &request, sizeof(request));
++                    if (ok && !server.get_tensor_async(sock, request)) {
++                        server.drain_sender();
++                        std::vector<uint8_t> response;
++                        ok = server.get_tensor(request, response) && send_msg(sock, response.data(), response.size());
++                    }
++                    break;
++                }
+                 case RPC_CMD_GET_TENSOR_2D:     ok = rpc_serve<RPC_CMD_GET_TENSOR_2D>    (sock, server, &rpc_server::get_tensor_2d);     break;
+                 case RPC_CMD_COPY_TENSOR:       ok = rpc_serve<RPC_CMD_COPY_TENSOR>      (sock, server, &rpc_server::copy_tensor);       break;
+                 case RPC_CMD_GRAPH_RECOMPUTE:   ok = rpc_serve<RPC_CMD_GRAPH_RECOMPUTE>  (sock, server, &rpc_server::graph_recompute);   break;
+@@ -3289,6 +3794,12 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
+     if (std::strcmp(name, "ggml_backend_rpc_add_server") == 0) {
+         return (void *)ggml_backend_rpc_add_server;
+     }
++    if (std::strcmp(name, "ggml_backend_rpc_set_unsynced") == 0) {
++        return (void *)ggml_backend_rpc_set_unsynced;
++    }
++    if (std::strcmp(name, "ggml_backend_rpc_get_tensor_cb") == 0) {
++        return (void *)ggml_backend_rpc_get_tensor_cb;
++    }
+     if (std::strcmp(name, "ggml_backend_rpc_start_server") == 0) {
+         return (void *)ggml_backend_rpc_start_server;
+     }
+diff --git a/ggml/src/ggml-rpc/transport.cpp b/ggml/src/ggml-rpc/transport.cpp
+index 1fb17482e..3c9b900bc 100644
+--- a/ggml/src/ggml-rpc/transport.cpp
++++ b/ggml/src/ggml-rpc/transport.cpp
+@@ -1,3 +1,5 @@
++#include <chrono>
++#include <cerrno>
+ #include "transport.h"
+ #include "log.h"
+ 
+@@ -826,6 +828,37 @@ bool socket_t::impl::send_data(const void * data, size_t size) {
+     return true;
+ }
+ 
++// GGML_SPIN_MS=N: wait actively for up to N ms before a blocking wait. A core that sleeps between the steps of a reply loses its
++// caches, and the work right after the wait is what the GPU is waiting for. 0 = off.
++static inline int64_t rpc_spin_us() {
++    static const int64_t us = getenv("GGML_SPIN_MS") ? 1000 * (int64_t) atoi(getenv("GGML_SPIN_MS")) : 0;
++    return us;
++}
++
++template <typename F>
++static bool rpc_spin_until(F && ready) {
++    const int64_t us = rpc_spin_us();
++    if (us <= 0) {
++        return false;
++    }
++    const auto t0 = std::chrono::steady_clock::now();
++    while (true) {
++        for (int i = 0; i < 32; ++i) {
++            if (ready()) {
++                return true;
++            }
++#if defined(__x86_64__)
++            for (int k = 0; k < 8; ++k) {
++                __builtin_ia32_pause();
++            }
++#endif
++        }
++        if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(us)) {
++            return false;
++        }
++    }
++}
++
+ bool socket_t::impl::recv_data(void * data, size_t size) {
+     LOG_DBG3("[%s] transport: %s, size: %s\n", __func__, use_rdma ? "RDMA" : "TCP", rpc_log_format_size(size).c_str());
+ #ifdef GGML_RPC_RDMA_APPLE
+@@ -840,7 +873,18 @@ bool socket_t::impl::recv_data(void * data, size_t size) {
+     size_t bytes_recv = 0;
+     while (bytes_recv < size) {
+         size_t size_to_recv = std::min(size - bytes_recv, MAX_CHUNK_SIZE);
+-        ssize_t n = recv(fd, (char *)data + bytes_recv, size_to_recv, 0);
++        ssize_t n = -1;
++#if defined(__linux__)
++        const bool polled = rpc_spin_until([&] {
++            n = recv(fd, (char *)data + bytes_recv, size_to_recv, MSG_DONTWAIT);
++            return n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
++        });
++#else
++        const bool polled = false;
++#endif
++        if (!polled) {
++            n = recv(fd, (char *)data + bytes_recv, size_to_recv, 0);
++        }
+         if (n < 0) {
+             LOG_ERROR("recv failed (bytes_recv=%zu, size_to_recv=%zu)\n",
+                            bytes_recv, size_to_recv);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 9c0d04fbd..df9ab41bf 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -181,7 +181,7 @@ void ggml_vk_rwkv_wkv6(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
+ void ggml_vk_rwkv_wkv7(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+ void ggml_vk_gated_linear_attn(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+-void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
++void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, const ggml_tensor * state_out = nullptr);
+ void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+ void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
+ void ggml_vk_opt_step_adamw(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 3a4df1180..84ff18949 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -681,6 +681,9 @@ static constexpr std::initializer_list<ggml_op> rms_norm_view_set_rows_pattern {
+ 
+ static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+ 
++// the state of a delta net and its copy to the state cache
++static constexpr std::initializer_list<ggml_op> gdn_state_cpy_pattern { GGML_OP_GATED_DELTA_NET, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY };
++
+ // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
+ static constexpr std::initializer_list<ggml_op> hc_post_gate_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+ 
+@@ -1598,6 +1601,9 @@ struct ggml_backend_vk_context {
+     std::unordered_map<const void *, std::unique_ptr<vk_cached_graph>> vk_graphs;
+     uint64_t vk_graph_lookup_count = 0;
+     vk_cached_graph * active_capture_graph = nullptr;
++    // signaled by the host when data that queued work waits for was written, see ggml_backend_vk_host_fill_begin
++    vk_semaphore host_fill_semaphore {};
++
+     // pools of dropped captures, freed after the next synchronize
+     std::vector<vk_graph_resources> vk_graphs_retired;
+ 
+@@ -1621,6 +1627,8 @@ struct ggml_backend_vk_context {
+     // QSA indexer gather+add+top_k fused into one radix-select
+     bool fused_topk_qsa {};
+     bool fused_hc_post_gate {};
++    // GATED_DELTA_NET that writes its state straight to the state cache
++    bool fused_gdn_state {};
+     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+     vk_moe_fusion fused_moe {VK_MOE_NONE};
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 9d2fd7767..696a65781 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,5 +1,6 @@
+ #include "ggml-vulkan-common.h"
+ 
++#include <atomic>
+ #include <numeric>
+ 
+ #define GGML_COMMON_DECL_CPP
+@@ -383,10 +384,48 @@ static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context *
+     return range;
+ }
+ 
++// GGML_SPIN_MS=N: wait actively for up to N ms before a blocking wait. A core that sleeps between the steps of a reply loses its
++// caches, and the work right after the wait is what the GPU is waiting for. 0 = off.
++static inline int64_t vk_spin_us() {
++    static const int64_t us = getenv("GGML_SPIN_MS") ? 1000 * (int64_t) atoi(getenv("GGML_SPIN_MS")) : 0;
++    return us;
++}
++
++template <typename F>
++static bool vk_spin_until(F && ready) {
++    const int64_t us = vk_spin_us();
++    if (us <= 0) {
++        return false;
++    }
++    const auto t0 = std::chrono::steady_clock::now();
++    while (true) {
++        for (int i = 0; i < 32; ++i) {
++            if (ready()) {
++                return true;
++            }
++#if defined(__x86_64__)
++            for (int k = 0; k < 8; ++k) {
++                __builtin_ia32_pause();
++            }
++#endif
++        }
++        if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(us)) {
++            return false;
++        }
++    }
++}
++
+ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+     // Use waitForFences while most of the graph executes. Hopefully the CPU can sleep
+     // during this wait.
+     if (ctx->almost_ready_fence_pending) {
++        vk_spin_until([&] {
++            try {
++                return ctx->device->device.getFenceStatus(ctx->almost_ready_fence) != vk::Result::eNotReady;
++            } catch (vk::SystemError &) {
++                return true; // reported by the wait below
++            }
++        });
+         VK_CHECK(ctx->device->device.waitForFences({ ctx->almost_ready_fence }, true, UINT64_MAX), "almost_ready_fence", ctx->device);
+         ctx->device->device.resetFences({ ctx->almost_ready_fence });
+         ctx->almost_ready_fence_pending = false;
+@@ -1315,6 +1354,36 @@ void ggml_vk_wait_events(vk_context& ctx, std::vector<vk::Event>&& events) {
+     );
+ }
+ 
++// A/B switches for the long-chat changes: letters in GGML_VK_LC_OFF, or in the file named by GGML_VK_LC_OFF_FILE
++// (read again every 20 ms), turn a change off. s: scalar FA staging, d: no whole-cache dequant, k: split K for skinny matmuls
++static bool ggml_vk_lc_on(char c) {
++    static const char * off  = getenv("GGML_VK_LC_OFF");
++    static const char * file = getenv("GGML_VK_LC_OFF_FILE");
++    if (off && strchr(off, c)) {
++        return false;
++    }
++    if (!file) {
++        return true;
++    }
++    static std::atomic<int64_t>  next { 0 };
++    static std::atomic<uint32_t> mask { 0 };
++    const int64_t now = ggml_time_ms();
++    if (now >= next.load()) {
++        next = now + 20;
++        uint32_t m = 0;
++        if (FILE * f = fopen(file, "r")) {
++            for (int ch = fgetc(f); ch != EOF; ch = fgetc(f)) {
++                if (ch >= 'a' && ch <= 'z') {
++                    m |= 1u << (ch - 'a');
++                }
++            }
++            fclose(f);
++        }
++        mask = m;
++    }
++    return !(mask.load() & (1u << (c - 'a')));
++}
++
+ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type k_type, ggml_type v_type, bool f32acc, bool kv_rows) {
+ 
+     vk_fa_tuning_params result{};
+@@ -1377,7 +1446,10 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+     // The scalar shader's column loop is empty if there are more thread groups than KV columns.
+     result.workgroup_size = std::min(result.workgroup_size, result.block_cols * result.d_split * result.row_split);
+ 
+-    result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ? 1 : 0;
++    // Stage K/V through shared memory on AMD RDNA with unified memory as well (from llama250.cpp by Naster17, after PR #28507).
++    // Discrete RDNA2 cards were reported to crash with it, so they keep the default.
++    const bool amd_rdna_uma = device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN && device->uma && ggml_vk_lc_on('s');
++    result.shmem_staging = ((device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) || amd_rdna_uma) ? 1 : 0;
+ 
+ #if VK_HEADER_VERSION >= 287
+     // Honeykrisp: with row split, K/V loads from the buffer are the bottleneck. Staging them and 8 subgroups for 16-row blocks is 1.4x to 2.5x faster (M3 Max).
+@@ -2382,6 +2454,12 @@ static uint32_t ggml_vk_moe_gate_up_ksplit(bool dense) {
+     return dense ? 4 : 1;
+ }
+ 
++// GGML_VK_MOE_SG: subgroup size of the MoE kernels, default: that of the device
++static uint32_t ggml_vk_moe_sg(const vk_device & device) {
++    static const int v = getenv("GGML_VK_MOE_SG") ? atoi(getenv("GGML_VK_MOE_SG")) : 0;
++    return v > 0 ? (uint32_t) v : device->subgroup_size;
++}
++
+ // Every type with a dequantize4 has a MoE kernel, which leaves out the ternary types.
+ static bool ggml_vk_moe_vec_shader(const vk_device & device, ggml_type type, size_t & len, const char *& data) {
+     switch (type) {
+@@ -4008,9 +4086,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ #define FP8_DMMV_SHADERS(NAME, REDUC) (device->float8_native ? NAME ## _native[REDUC] : NAME[REDUC])
+ #define BF16_DMMV_SHADERS(NAME, REDUC) (device->bf16_native ? NAME ## _native[REDUC] : NAME[REDUC])
+ 
++    // RDNA1 (measured on BC-250): K- and I-quants are faster with 32-wide subgroups, which leave no threads idle at
++    // K = 256, and with more rows per workgroup when several columns share the weights. Q8_0 stays 64 wide with 2 rows.
++    static const bool rdna1_tune_env = !getenv("GGML_VK_RDNA1_TUNE") || atoi(getenv("GGML_VK_RDNA1_TUNE")) != 0;
++    const bool rdna1_tune = rdna1_tune_env && device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_RDNA1 &&
++                            use_subgroups16 && device->subgroup_size_control && device->subgroup_min_size <= 32;
++    const uint32_t base_rm_kq = rm_kq, base_rm_iq = rm_iq, base_rm_stdq = rm_stdq, base_force16 = force_subgroup_size16;
++
+     for (uint32_t w = 0; w < DMMV_WG_SIZE_COUNT; ++w) {
+         const uint32_t wg_size_subgroup   = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size : (subgroup_size * 4);
+         const uint32_t wg_size_subgroup16 = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size16 : (subgroup_size16 * 4);
++        const uint32_t base_wg16 = rdna1_tune ? (w == DMMV_WG_SIZE_SUBGROUP ? 32 : 128) : wg_size_subgroup16;
+ 
+         const shader_reduction_mode reduc = (use_subgroups && w == DMMV_WG_SIZE_SUBGROUP) ? SHADER_REDUCTION_MODE_SUBGROUP :
+                                             (use_subgroups && w == DMMV_WG_SIZE_LARGE) ? SHADER_REDUCTION_MODE_HYBRID :
+@@ -4021,6 +4107,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                                               SHADER_REDUCTION_MODE_SHMEM;
+ 
+         for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
++            const uint32_t rm_kq   = rdna1_tune ? (i == 0 ? 2 : 4) : base_rm_kq;
++            const uint32_t rm_iq   = rdna1_tune ? 4 : base_rm_iq;
++            const uint32_t rm_stdq = rdna1_tune ? (i == 0 ? 1 : 2) : base_rm_stdq;
++            const uint32_t wg_size_subgroup16    = base_wg16;
++            const uint32_t force_subgroup_size16 = rdna1_tune ? 32 : base_force16;
+             create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_F32 ][i], arr_dmmv_f32_f32[reduc], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {wg_size_subgroup, 1, i+1}, false, use_subgroups, force_subgroup_size);
+             create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_F16 ][i], arr_dmmv_f16_f32[reduc], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1}, false, use_subgroups, force_subgroup_size);
+             create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_BF16][i], BF16_DMMV_SHADERS(arr_dmmv_bf16_f32, reduc), mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1}, false, use_subgroups, force_subgroup_size);
+@@ -4121,6 +4212,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             }
+         }
+ 
++        {
++            const uint32_t rm_kq   = rdna1_tune ? 4 : base_rm_kq;
++            const uint32_t rm_iq   = rdna1_tune ? 4 : base_rm_iq;
++            const uint32_t rm_stdq = rdna1_tune ? 1 : base_rm_stdq;
++            const uint32_t wg_size_subgroup16    = base_wg16;
++            const uint32_t force_subgroup_size16 = rdna1_tune ? 32 : base_force16;
+         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_F32 ], arr_dmmv_id_f32_f32[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1, 1, 1}, {wg_size_subgroup, 1}, false, use_subgroups, force_subgroup_size);
+         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_F16 ], arr_dmmv_id_f16_f32[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {2, 1, 1}, {wg_size_subgroup, 2}, false, use_subgroups, force_subgroup_size);
+         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_BF16], BF16_DMMV_SHADERS(arr_dmmv_id_bf16_f32, reduc), mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {2, 1, 1}, {wg_size_subgroup, 2}, false, use_subgroups, force_subgroup_size);
+@@ -4151,6 +4248,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_NVFP4], OCP_DMMV_SHADERS(arr_dmmv_id_nvfp4_f32, reduc16), mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, true, use_subgroups16, force_subgroup_size16);
+         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_F8_E4M3], FP8_DMMV_SHADERS(arr_dmmv_id_f8_e4m3_f32, reduc16), mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, true, use_subgroups16, force_subgroup_size16);
+ 
++        }
+         if (device->integer_dot_product) {
+             const uint32_t subgroup_size_int = (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control) ? device->subgroup_min_size : device->subgroup_size;
+             const uint32_t wg_size_subgroup_int = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size_int : (subgroup_size_int * 4);
+@@ -5048,7 +5146,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                 for (uint32_t rep = 0; rep < 2; rep++) {
+                     const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_rep" : "");
+                     ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda][rep],
+-                        name.c_str(), gdn_len, gdn_data, "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
++                        name.c_str(), gdn_len, gdn_data, "main", 12, sizeof(vk_op_gated_delta_net_push_constants),
+                         wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep}, 1, true, use_subgroup_ops, gdn_subgroup_size);
+                 }
+             }
+@@ -5161,7 +5259,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         size_t len = 0;
+         const char * data = nullptr;
+         GGML_ASSERT(ggml_vk_moe_vec_shader(device, type, len, data));
+-        const uint32_t sg = device->subgroup_size;
++        const uint32_t sg = ggml_vk_moe_sg(device);
+         const vk_moe_vec_config c = ggml_vk_moe_vec_config(key.sum_slots);
+         const std::string name = std::string("mul_mat_vec_moe_") + ggml_type_name(type) + "_k" + std::to_string(key.K) +
+                                  (key.glu >= 0 ? std::string("_") + ggml_glu_op_name((ggml_glu_op)key.glu) : "") +
+@@ -7323,6 +7421,16 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
+         }
+     }
+ 
++    // RDNA1: float weights run faster with four subgroups per workgroup.
++    // GGML_VK_RDNA1_WG_LARGE: 0 = off, 1 = float weights, 2 = also Q8_0 with very few rows
++    static const int rdna1_wg_large = getenv("GGML_VK_RDNA1_WG_LARGE") ? atoi(getenv("GGML_VK_RDNA1_WG_LARGE")) : 0;
++    if (rdna1_wg_large > 0 && ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->architecture == vk_device_architecture::AMD_RDNA1 && k >= 1024) {
++        const bool is_float = a_type == GGML_TYPE_F32 || a_type == GGML_TYPE_F16 || a_type == GGML_TYPE_BF16;
++        if ((is_float && m <= 8192) || (rdna1_wg_large > 1 && a_type == GGML_TYPE_Q8_0 && m <= 64)) {
++            dmmv_wg = DMMV_WG_SIZE_LARGE;
++        }
++    }
++
+     const size_t dst_idx = d_type == GGML_TYPE_BF16;
+     if (b_type == GGML_TYPE_Q8_1) {
+         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+@@ -7643,6 +7751,15 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
+         }
+     }
+ 
++    // Skinny outputs with a partial tile fill only about one wave; split K once so that all units have work without
++    // reading the weights again for more N tiles (from llama250.cpp by Naster17).
++    if (split_k == 1 && !narrow_n && k >= 4096 && n >= 256 && !ctx->device->coopmat_support &&
++        ctx->device->architecture == vk_device_architecture::AMD_RDNA1 && ctx->device->shader_core_count != 0 &&
++        m > pipeline->wg_denoms[0] && m % pipeline->wg_denoms[0] != 0 &&
++        CEIL_DIV(m, pipeline->wg_denoms[0]) * CEIL_DIV(n, pipeline->wg_denoms[1]) <= ctx->device->shader_core_count && ggml_vk_lc_on('k')) {
++        split_k = 2;
++    }
++
+     // Each split starts on a 256-value boundary; keep the last split nonempty.
+     while (split_k > 1 && ROUNDUP_POW2(CEIL_DIV(uint64_t(k), split_k), 256) * (split_k - 1) >= k) {
+         --split_k;
+@@ -10376,7 +10493,7 @@ static bool ggml_vk_moe_vec_supported(const ggml_backend_vk_context * ctx, const
+ // size and count, sized as ggml_vk_moe_gate_up and ggml_vk_moe_down_sum size it.
+ static bool ggml_vk_moe_dispatch_fits(const vk_device & device, uint32_t sum_slots, uint64_t M, uint64_t n_used, uint32_t ksplit) {
+     const vk_moe_vec_config c = ggml_vk_moe_vec_config(sum_slots);
+-    const uint64_t size = (uint64_t)device->subgroup_size * c.nsg;
++    const uint64_t size = (uint64_t)ggml_vk_moe_sg(device) * c.nsg;
+     // gate+up has KSPLIT subgroups for every ROWS gate rows of an expert, and KSPLIT for the up rows. The sum has a workgroup for
+     // every ROWS rows.
+     const uint64_t n_workgroups = sum_slots > 0 ? M / c.rows : CEIL_DIV(2 * ksplit * n_used * M / c.rows, (uint64_t)c.nsg);
+@@ -11405,7 +11522,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+                                   v->nb[1] != (uint64_t)HSV * ggml_type_size(v->type)) &&
+                                  (HSK % 8) == 0 && (HSV % 8) == 0);
+     // if row lists would read each quantized cache cell 4+ times on average, dequantize the whole cache instead
++    // (not on RDNA1: slower there, and the scratch grows by hundreds of MB; from llama250.cpp by Naster17, issue #34753)
+     const bool dequant_cache = kv_rows && !rows_compact && k_quant && v_quant &&
++                               (ctx->device->architecture != vk_device_architecture::AMD_RDNA1 || !ggml_vk_lc_on('d')) &&
+                                (uint64_t)neq3 * std::min<int64_t>(KV, nek1) >= 4 * (uint64_t)nek1 * nek3;
+     // rows per head in the f16 scratch
+     const uint32_t kv_scratch_rows = dequant_cache ? (uint32_t)nek1 : KV;
+@@ -11835,7 +11954,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+         GGML_ABORT("Requested preallocation size is too large");
+     }
+     if (ctx->prealloc_size_split_k < split_k_size) {
+-        ctx->prealloc_size_split_k = split_k_size;
++        ctx->prealloc_size_split_k = std::max<uint64_t>(split_k_size, std::min<uint64_t>(ROUNDUP_POW2(split_k_size, 8ull*1024*1024), ctx->device->properties.limits.maxStorageBufferRange));
+         ggml_vk_preallocate_buffers(ctx, subctx);
+     }
+ 
+@@ -11858,7 +11977,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+         ggml_pipeline_request_descriptor_sets(ctx, pipeline_fa_mask_opt, 1);
+ 
+         if (ctx->prealloc_size_y < mask_opt_size) {
+-            ctx->prealloc_size_y = mask_opt_size;
++            ctx->prealloc_size_y = ROUNDUP_POW2(mask_opt_size, 1024*1024);
+             ggml_vk_preallocate_buffers(ctx, subctx);
+         }
+         if (ctx->prealloc_y_need_sync) {
+@@ -11876,7 +11995,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     if (use_sparse) {
+         ggml_pipeline_request_descriptor_sets(ctx, sparse_compact_pipeline, 1);
+         if (ctx->prealloc_size_y < sparse_idx_size) {
+-            ctx->prealloc_size_y = sparse_idx_size;
++            ctx->prealloc_size_y = ROUNDUP_POW2(sparse_idx_size, 1024*1024);
+             ggml_vk_preallocate_buffers(ctx, subctx);
+         }
+         if (ctx->prealloc_y_need_sync) {
+@@ -14233,7 +14352,7 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
+         pc, {n_tiles_kv, n_tiles_t, n_streams});
+ }
+ 
+-void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
++void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, const ggml_tensor * state_out) {
+     const ggml_tensor * src_q     = dst->src[0];
+     const ggml_tensor * src_k     = dst->src[1];
+     const ggml_tensor * src_v     = dst->src[2];
+@@ -14249,7 +14368,8 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
+     const uint32_t K = (uint32_t)ggml_get_op_params_i32(dst, 0);
+ 
+-    const uint32_t s_off = S_v * H * n_tokens * n_seqs;
++    // a separate state buffer starts at the first state (see ggml_vk_can_fuse_gdn_state)
++    const uint32_t s_off = state_out ? 0 : S_v * H * n_tokens * n_seqs;
+ 
+     const ggml_tensor * src_g = dst->src[3];
+     const bool replay = dst->src[6] != nullptr;
+@@ -14290,6 +14410,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+         : (use_cm ? cm
+                    : ggml_vk_op_get_pipeline(ctx, dst->src[0], dst->src[1], dst->src[2], dst, dst->op));
+     GGML_ASSERT(pipeline != nullptr);
++    GGML_ASSERT(!state_out || !use_cm);
+ 
+     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+ 
+@@ -14377,7 +14498,8 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+     } else {
+         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+             {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
+-             src_buf[6], src_buf[7], src_buf[8], src_buf[9]},
++             src_buf[6], src_buf[7], src_buf[8], src_buf[9],
++             state_out ? ggml_vk_tensor_subbuffer(ctx, state_out) : dst_buf},
+             pc, groups);
+     }
+     if (use_v128) {
+@@ -16935,7 +17057,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+         break;
+ 
+     case GGML_OP_GATED_DELTA_NET:
+-        ggml_vk_gated_delta_net(ctx, compute_ctx, node);
++        ggml_vk_gated_delta_net(ctx, compute_ctx, node, ctx->fused_gdn_state ? cgraph->nodes[node_idx + 3] : nullptr);
+ 
+         break;
+ 
+@@ -17171,6 +17293,10 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+     ctx->compute_cmd_pool.destroy(ctx->device->device);
+     if (ctx->device->async_use_transfer_queue) {
+         ctx->device->device.destroySemaphore(ctx->transfer_semaphore.s);
++    }
++    if (ctx->host_fill_semaphore.s) {
++        ctx->device->device.destroySemaphore(ctx->host_fill_semaphore.s);
++        ctx->host_fill_semaphore.s = nullptr;
+ 
+         ctx->transfer_cmd_pool.destroy(ctx->device->device);
+     }
+@@ -17819,6 +17945,80 @@ static bool ggml_vk_can_fuse_unary_mul_pair(const struct ggml_cgraph * cgraph, i
+            ggml_vk_can_fuse_unary_mul(cgraph, node_idx, node_idx + 1);
+ }
+ 
++// GGML_VK_GDN_STATE_CPY=1: a delta net writes its new state to the state cache itself, instead of to its result, from where a
++// CPY moves it (2 MiB per layer for qwen4exp).
++static bool ggml_vk_gdn_state_cpy_enabled() {
++    static const bool enabled = getenv("GGML_VK_GDN_STATE_CPY") != nullptr && atoi(getenv("GGML_VK_GDN_STATE_CPY")) != 0;
++    return enabled;
++}
++
++static bool ggml_vk_can_fuse_gdn_state(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
++    const int n = (int) gdn_state_cpy_pattern.size();
++    if (cgraph->nodes[node_idx]->op != GGML_OP_GATED_DELTA_NET || !ggml_vk_gdn_state_cpy_enabled() || node_idx + n > cgraph->n_nodes) {
++        return false;
++    }
++    for (int j = 0; j < n; ++j) {
++        const ggml_tensor * node = cgraph->nodes[node_idx + j];
++        if (node->op != gdn_state_cpy_pattern.begin()[j] || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++            return false;
++        }
++    }
++    const ggml_tensor * gdn   = cgraph->nodes[node_idx];
++    const ggml_tensor * state = cgraph->nodes[node_idx + 1];
++    const ggml_tensor * cell  = cgraph->nodes[node_idx + 2];
++    const ggml_tensor * cpy   = cgraph->nodes[node_idx + 3];
++    const ggml_tensor * v     = gdn->src[2];
++
++    // only the subgroup shader has the binding for the state
++    const int rep = gdn->src[6] != nullptr;
++    if (ctx->device->pipeline_gated_delta_net_cm[rep] || ctx->device->pipeline_gated_delta_net_cm_v32[rep] ||
++        ctx->device->pipeline_gated_delta_net_cm_v128[rep]) {
++        return false;
++    }
++
++    // the copied view is the whole state, and nothing else reads it
++    const int64_t n_attn  = ggml_nelements(v);
++    const int64_t n_state = v->ne[0] * v->ne[0] * v->ne[1] * v->ne[3];
++    if (ggml_get_op_params_i32(gdn, 0) != 1 || gdn->type != GGML_TYPE_F32 || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++        cpy->src[0] != state || cpy->src[1] != cell || state->src[0] != gdn || state->view_src != gdn ||
++        state->view_offs != n_attn * sizeof(float) || ggml_nelements(state) != n_state || state->type != GGML_TYPE_F32 ||
++        cpy->type != GGML_TYPE_F32 || !ggml_is_contiguous(state) || !ggml_is_contiguous(cpy) ||
++        get_misalign_bytes(ctx, cpy) != 0 ||
++        ggml_node_get_use_count(cgraph, node_idx + 1) != 1 || (state->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return false;
++    }
++    // every other reader of the result must be a view of the attention output
++    int n_left = ggml_node_get_use_count(cgraph, node_idx) - 1;
++    for (int j = node_idx + n; n_left > 0 && j < cgraph->n_nodes; ++j) {
++        const ggml_tensor * node = cgraph->nodes[j];
++        for (int s = 0; s < GGML_MAX_SRC; ++s) {
++            if (node->src[s] != gdn) {
++                continue;
++            }
++            if (node->op != GGML_OP_VIEW || node->view_src != gdn || node->view_offs + ggml_nbytes(node) > n_attn * sizeof(float)) {
++                return false;
++            }
++            n_left--;
++        }
++    }
++    if (n_left != 0) {
++        return false;
++    }
++
++    // The shader reads all of a column's state before it writes that column, and no other column, so the state may be updated
++    // in place. Nothing else may share memory with the cell.
++    if (ggml_vk_tensors_overlap(gdn, cpy, false)) {
++        return false;
++    }
++    for (int s = 0; s < GGML_MAX_SRC; ++s) {
++        const ggml_tensor * src = gdn->src[s];
++        if (src && src->buffer && ggml_backend_buffer_is_vk(src->buffer) && ggml_vk_tensors_overlap(src, cpy, s == 5)) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_idx) {
+     if (!ggml_can_fuse_subgraph(cgraph, node_idx, hc_post_gate_pattern, { node_idx + 3 }) ||
+         !ggml_check_edges(cgraph, node_idx, hc_post_gate_edges)) {
+@@ -18996,6 +19196,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->fused_topk_moe_scale = false;
+         ctx->fused_topk_qsa = false;
+         ctx->fused_hc_post_gate = false;
++        ctx->fused_gdn_state = false;
+         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+         ctx->fused_moe = VK_MOE_NONE;
+         const char *fusion_string {};
+@@ -19017,6 +19218,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 for (const vk_epilogue_branch & branch : epilogue.branches) {
+                     ctx->fused_ops_write_mask |= 1u << branch.out_node;
+                 }
++            } else if (ggml_vk_can_fuse_gdn_state(ctx, cgraph, i)) {
++                ctx->num_additional_fused_ops = (int) gdn_state_cpy_pattern.size() - 1;
++                // the attention output goes to the GATED_DELTA_NET's own result, the state to the CPY's destination
++                ctx->fused_ops_write_mask |= 1;
++                ctx->fused_gdn_state = true;
++                fusion_string = "GDN_STATE_CPY";
+             } else if (num_adds) {
+                 ctx->num_additional_fused_ops = num_adds - 1;
+                 fusion_string = "MULTI_ADD";
+@@ -19212,8 +19419,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+ 
+         // Check whether fusion would overwrite src operands while they're still in use.
+         // If so, disable fusion.
+-        // A generated epilogue checked its overlaps when it was found.
+-        if (ctx->num_additional_fused_ops && !ctx->epilogue) {
++        // A generated epilogue checked its overlaps when it was found, and so did GDN_STATE_CPY, which may update the state
++        // in place.
++        if (ctx->num_additional_fused_ops && !ctx->epilogue && !ctx->fused_gdn_state) {
+             // There are up to two output nodes - topk_moe has two.
+             uint32_t bits = ctx->fused_ops_write_mask & ~(1 << ctx->num_additional_fused_ops);
+             ggml_tensor *output_nodes[2] {};
+@@ -19577,6 +19785,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+         if (keep_pattern(rope_view_set_rows_pattern)) {
+             continue;
+         }
++        if (ggml_vk_gdn_state_cpy_enabled() && keep_pattern(gdn_state_cpy_pattern)) {
++            continue;
++        }
+         if (match_pattern(hc_post_gate_pattern, first_unused)) {
+             add_pattern_alloc_deps((int) hc_post_gate_pattern.size(), first_unused + (int) hc_post_gate_pattern.size() - 1);
+             keep_pattern(hc_post_gate_pattern);
+@@ -19653,6 +19864,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
+                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
+                 match_pattern(rope_view_set_rows_pattern, j) ||
++                (ggml_vk_gdn_state_cpy_enabled() && match_pattern(gdn_state_cpy_pattern, j)) ||
+                 match_pattern(hc_post_gate_pattern, j) ||
+                 match_pattern(hc_post_sigmoid_gate_pattern, j)) {
+                 continue;
+@@ -21091,11 +21303,79 @@ static ggml_backend_feature * ggml_backend_vk_get_features(ggml_backend_reg_t re
+     return features + 1;
+ }
+ 
++// Makes all work queued after this call wait until the host has written dst. Returns where to write, or nullptr if dst
++// is not mapped. The writer calls ggml_backend_vk_host_fill_end with the same value, from any thread, in the order of the begins.
++static void * ggml_backend_vk_host_fill_begin(ggml_backend_t backend, ggml_tensor * dst, uint64_t * value) {
++    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
++    if (dst->buffer->buft != ggml_backend_vk_get_default_buffer_type(backend) || ctx->device->serialize_submissions) {
++        return nullptr;
++    }
++    vk_buffer buf = ((ggml_backend_vk_buffer_context *)dst->buffer->context)->dev_buffer;
++    const auto flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
++    if ((buf->memory_property_flags & flags) != flags || buf->ptr == nullptr) {
++        return nullptr;
++    }
++    // work recorded earlier must not wait for the host
++    if (!ggml_vk_graph_flush_pending(ctx)) {
++        return nullptr;
++    }
++    if (!ctx->host_fill_semaphore.s) {
++        vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
++        vk::SemaphoreCreateInfo ci{};
++        ci.setPNext(&tci);
++        ctx->host_fill_semaphore.s = ctx->device->device.createSemaphore(ci);
++        ctx->host_fill_semaphore.value = 0;
++    }
++    *value = ++ctx->host_fill_semaphore.value;
++
++    vk_context cctx = ggml_vk_get_compute_ctx(ctx);
++    cctx->s->wait_semaphores.push_back(ctx->host_fill_semaphore);
++    cctx->s->buffer->buf.pipelineBarrier(
++        vk::PipelineStageFlagBits::eHost, cctx->p->q->stage_flags, {},
++        { { vk::AccessFlagBits::eHostWrite, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eTransferRead } }, {}, {});
++    ggml_vk_ctx_end(cctx);
++    ggml_vk_submit(cctx, {});
++    ctx->submit_pending = true;
++    ctx->compute_ctx.reset();
++
++    return (uint8_t *) buf->ptr + vk_tensor_offset(dst) + dst->view_offs;
++}
++
++static void ggml_backend_vk_host_fill_end(ggml_backend_t backend, uint64_t value) {
++    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
++    vk::SemaphoreSignalInfo info{ ctx->host_fill_semaphore.s, value };
++    ctx->device->device.signalSemaphore(info);
++}
++
++// Only waits, unlike event_synchronize, which also releases the event's command buffer and must run on the backend's thread.
++static void ggml_backend_vk_event_wait_host(ggml_backend_event_t event) {
++    auto device = ggml_vk_get_device(((ggml_backend_vk_device_context *)event->device->context)->device);
++    vk_event * vkev = (vk_event *)event->context;
++    vk::SemaphoreWaitInfo swi{ vk::SemaphoreWaitFlags{}, vkev->tl_semaphore.s, vkev->tl_semaphore.value };
++    vk_spin_until([&] {
++        try {
++            return device->device.getSemaphoreCounterValue(vkev->tl_semaphore.s) >= vkev->tl_semaphore.value;
++        } catch (vk::SystemError &) {
++            return true;
++        }
++    });
++    VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_wait_host", device);
++}
++
+ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     UNUSED(reg);
+     if (strcmp(name, "ggml_backend_get_features") == 0) {
+         return (void *) ggml_backend_vk_get_features;
+     }
++    if (strcmp(name, "ggml_backend_vk_host_fill_begin") == 0) {
++        return (void *) ggml_backend_vk_host_fill_begin;
++    }
++    if (strcmp(name, "ggml_backend_vk_host_fill_end") == 0) {
++        return (void *) ggml_backend_vk_host_fill_end;
++    }
++    if (strcmp(name, "ggml_backend_vk_event_wait_host") == 0) {
++        return (void *) ggml_backend_vk_event_wait_host;
++    }
+ #if !defined(_WIN32)
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *) ggml_backend_vk_comm_init;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+index 75c32a067..eeb5c7c5c 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+@@ -62,6 +62,8 @@ layout(binding = 7)  readonly buffer PKBuf    { FLOAT_TYPE data_pk[];    };
+ layout(binding = 8)  readonly buffer PVBuf    { FLOAT_TYPE data_pv[];    };
+ layout(binding = 9)  readonly buffer PGBBuf   { FLOAT_TYPE data_pgb[];   };
+ layout(binding = 10) readonly buffer NRepBuf  { int        data_n_rep[]; };
++// where the state goes: the op's result, or the cell of the state cache (GDN_STATE_CPY)
++layout(binding = 11) writeonly buffer StateOutBuf { FLOAT_TYPE data_state_out[]; };
+ 
+ #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
+ shared FLOAT_TYPE temp[SUBGROUP_SIZE];
+@@ -178,7 +180,7 @@ void main() {
+ 
+         if (keep != 0) {
+             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-                data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
++                data_state_out[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+             }
+         }
+     }
+@@ -245,7 +247,7 @@ void main() {
+             if (target_slot >= 0 && target_slot < int(K)) {
+                 const uint slot_base = s_off + uint(target_slot) * state_size_per_snap + state_out_base;
+                 [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-                    data_dst[slot_base + col * S_V + row_index(r, lane)] = s_shard[r];
++                    data_state_out[slot_base + col * S_V + row_index(r, lane)] = s_shard[r];
+                 }
+             }
+         }
+@@ -254,7 +256,7 @@ void main() {
+     // replay with keep: the state output is the state after the replay
+     if (K == 1u && !(REPLAY != 0 && keep != 0)) {
+         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-            data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
++            data_state_out[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+         }
+     }
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp
+index e81ed5cb5..6cf5b5c73 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp
+@@ -6,6 +6,8 @@
+ 
+ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+ 
++layout (binding = 0) readonly buffer A_Q4_K_128 {block_q4_K_packed128 data_a_q4_k_packed128[];};
++
+ FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+ 
+ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
+@@ -14,11 +16,13 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im,
+ 
+     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+         const uint ib0 = a_offset + (first_row + n*row_stride)*num_blocks_per_row;
+-        const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a[ib0 + i].dm);
++        // dm and all scales in one 16-byte load
++        const uvec4 hdr = data_a_q4_k_packed128[ib0 + i].q4k[0];
++        const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(unpackHalf2x16(hdr.x));
+ 
+-        const uint32_t scale0_u32 = data_a_packed16[ib0 + i].scales[v_im    ];
+-        const uint32_t scale4_u32 = data_a_packed16[ib0 + i].scales[v_im + 2];
+-        const uint32_t scale8_u32 = data_a_packed16[ib0 + i].scales[v_im + 4];
++        const uint32_t scale0_u32 = (hdr.y >> (16*v_im)) & 0xFFFF;
++        const uint32_t scale4_u32 = (hdr.z >> (16*v_im)) & 0xFFFF;
++        const uint32_t scale8_u32 = (hdr.w >> (16*v_im)) & 0xFFFF;
+ 
+         const uint32_t scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
+         const uint32_t scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0) >> 2;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp
+index 742010c87..f8f4511cc 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp
+@@ -6,6 +6,8 @@
+ 
+ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+ 
++layout (binding = 0) readonly buffer A_Q5_K_128 {block_q5_K_packed128 data_a_q5_k_packed128[];};
++
+ FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+ 
+ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint l0, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
+@@ -14,11 +16,13 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im,
+ 
+     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+         const uint ib0 = a_offset + (first_row + n*row_stride)*num_blocks_per_row;
+-        const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a[ib0 + i].dm);
++        // dm and all scales in one 16-byte load
++        const uvec4 hdr = data_a_q5_k_packed128[ib0 + i].q5k[0];
++        const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(unpackHalf2x16(hdr.x));
+ 
+-        const uint32_t scale0_u32 = data_a_packed16[ib0 + i].scales[v_im    ];
+-        const uint32_t scale4_u32 = data_a_packed16[ib0 + i].scales[v_im + 2];
+-        const uint32_t scale8_u32 = data_a_packed16[ib0 + i].scales[v_im + 4];
++        const uint32_t scale0_u32 = (hdr.y >> (16*v_im)) & 0xFFFF;
++        const uint32_t scale4_u32 = (hdr.z >> (16*v_im)) & 0xFFFF;
++        const uint32_t scale8_u32 = (hdr.w >> (16*v_im)) & 0xFFFF;
+ 
+         const uint32_t scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
+         const uint32_t scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0) >> 2;
+@@ -34,83 +38,27 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im,
+         const FLOAT_TYPE sc6 = scale8_f.z;
+         const FLOAT_TYPE sc7 = scale8_f.w;
+ 
+-        const uint32_t qs0_16_u32 = uint32_t(data_a_packed16[ib0 + i].qs[q_offset / 2]) | (uint32_t(data_a_packed16[ib0 + i].qs[q_offset / 2 + 8]) << 16);
+-        const uint32_t qs64_80_u32 = uint32_t(data_a_packed16[ib0 + i].qs[q_offset / 2 + 32]) | (uint32_t(data_a_packed16[ib0 + i].qs[q_offset / 2 + 40]) << 16);
+-
+-        uint32_t qs0_16_u32_lo4 = qs0_16_u32 & 0x0F0F0F0F;
+-        uint32_t qs0_16_u32_hi4 = (qs0_16_u32 >> 4) & 0x0F0F0F0F;
+-        uint32_t qs64_80_u32_lo4 = qs64_80_u32 & 0x0F0F0F0F;
+-        uint32_t qs64_80_u32_hi4 = (qs64_80_u32 >> 4) & 0x0F0F0F0F;
+-
+-        const uint32_t qh = pack32(u16vec2(data_a_packed16[ib0 + i].qh[l0 / 2], data_a_packed16[ib0 + i].qh[l0 / 2 + 8]));
+-
+-        const uint32_t qs0_16_lo4_offset16 = ((qh >> (2*v_im)) & 0x01010101) << 4;
+-        const uint32_t qs0_16_hi4_offset16 = ((qh >> (2*v_im)) & 0x02020202) << 3;
+-        const uint32_t qs64_80_lo4_offset16 = ((qh >> (2*v_im)) & 0x10101010);
+-        const uint32_t qs64_80_hi4_offset16 = ((qh >> (2*v_im)) & 0x20202020) >> 1;
+-
+-        qs0_16_u32_lo4 += qs0_16_lo4_offset16;
+-        qs0_16_u32_hi4 += qs0_16_hi4_offset16;
+-        qs64_80_u32_lo4 += qs64_80_lo4_offset16;
+-        qs64_80_u32_hi4 += qs64_80_hi4_offset16;
+-
+-        const vec4 qs0_16_lo4 = vec4(unpack8(qs0_16_u32_lo4));
+-        const vec4 qs64_80_lo4 = vec4(unpack8(qs64_80_u32_lo4));
+-        const vec4 qs0_16_hi4 = vec4(unpack8(qs0_16_u32_hi4));
+-        const vec4 qs64_80_hi4 = vec4(unpack8(qs64_80_u32_hi4));
+-
+-        const FLOAT_TYPE q4_0  = qs0_16_lo4.x;
+-        const FLOAT_TYPE q4_1  = qs0_16_lo4.y;
+-        const FLOAT_TYPE q4_2  = qs0_16_lo4.z;
+-        const FLOAT_TYPE q4_3  = qs0_16_lo4.w;
+-        const FLOAT_TYPE q4_4  = qs0_16_hi4.x;
+-        const FLOAT_TYPE q4_5  = qs0_16_hi4.y;
+-        const FLOAT_TYPE q4_6  = qs0_16_hi4.z;
+-        const FLOAT_TYPE q4_7  = qs0_16_hi4.w;
+-        const FLOAT_TYPE q4_8  = qs64_80_lo4.x;
+-        const FLOAT_TYPE q4_9  = qs64_80_lo4.y;
+-        const FLOAT_TYPE q4_10 = qs64_80_lo4.z;
+-        const FLOAT_TYPE q4_11 = qs64_80_lo4.w;
+-        const FLOAT_TYPE q4_12 = qs64_80_hi4.x;
+-        const FLOAT_TYPE q4_13 = qs64_80_hi4.y;
+-        const FLOAT_TYPE q4_14 = qs64_80_hi4.z;
+-        const FLOAT_TYPE q4_15 = qs64_80_hi4.w;
++        const uint32_t qs0_u32 = data_a_packed32[ib0 + i].qs[q_offset / 4];
++        const uint32_t qs64_u32 = data_a_packed32[ib0 + i].qs[q_offset / 4 + 16];
++        const uint32_t qh = data_a_packed32[ib0 + i].qh[l0 / 4] >> (2*v_im);
++
++        const vec4 qs0_lo4 = vec4(unpack8((qs0_u32 & 0x0F0F0F0F) | ((qh & 0x01010101) << 4)));
++        const vec4 qs0_hi4 = vec4(unpack8(((qs0_u32 >> 4) & 0x0F0F0F0F) | ((qh & 0x02020202) << 3)));
++        const vec4 qs64_lo4 = vec4(unpack8((qs64_u32 & 0x0F0F0F0F) | (qh & 0x10101010)));
++        const vec4 qs64_hi4 = vec4(unpack8(((qs64_u32 >> 4) & 0x0F0F0F0F) | ((qh & 0x20202020) >> 1)));
+ 
+         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+-            vec2 by10 =  load_b_vec2((j*p.batch_stride_b + b_offset + y1_idx) / 2     );
+-            vec2 by116 = load_b_vec2((j*p.batch_stride_b + b_offset + y1_idx) / 2 +  8);
+-            vec2 by132 = load_b_vec2((j*p.batch_stride_b + b_offset + y1_idx) / 2 + 16);
+-            vec2 by148 = load_b_vec2((j*p.batch_stride_b + b_offset + y1_idx) / 2 + 24);
+-            vec2 by20 =  load_b_vec2((j*p.batch_stride_b + b_offset + y2_idx) / 2     );
+-            vec2 by216 = load_b_vec2((j*p.batch_stride_b + b_offset + y2_idx) / 2 +  8);
+-            vec2 by232 = load_b_vec2((j*p.batch_stride_b + b_offset + y2_idx) / 2 + 16);
+-            vec2 by248 = load_b_vec2((j*p.batch_stride_b + b_offset + y2_idx) / 2 + 24);
+-
+-            const FLOAT_TYPE sx =
+-              fma(FLOAT_TYPE(by10.x), q4_0,
+-              fma(FLOAT_TYPE(by10.y), q4_1,
+-              fma(FLOAT_TYPE(by116.x), q4_2,
+-                 FLOAT_TYPE(by116.y) * q4_3)));
+-            const FLOAT_TYPE sy =
+-              fma(FLOAT_TYPE(by132.x), q4_4,
+-              fma(FLOAT_TYPE(by132.y), q4_5,
+-              fma(FLOAT_TYPE(by148.x), q4_6,
+-                 FLOAT_TYPE(by148.y) * q4_7)));
+-            const FLOAT_TYPE sz =
+-              fma(FLOAT_TYPE(by20.x), q4_8,
+-              fma(FLOAT_TYPE(by20.y), q4_9,
+-              fma(FLOAT_TYPE(by216.x), q4_10,
+-                 FLOAT_TYPE(by216.y) * q4_11)));
+-            const FLOAT_TYPE sw =
+-              fma(FLOAT_TYPE(by232.x), q4_12,
+-              fma(FLOAT_TYPE(by232.y), q4_13,
+-              fma(FLOAT_TYPE(by248.x), q4_14,
+-                 FLOAT_TYPE(by248.y) * q4_15)));
++            const vec4 by10 =  load_b_vec4((j*p.batch_stride_b + b_offset + y1_idx) / 4    );
++            const vec4 by132 = load_b_vec4((j*p.batch_stride_b + b_offset + y1_idx) / 4 + 8);
++            const vec4 by20 =  load_b_vec4((j*p.batch_stride_b + b_offset + y2_idx) / 4    );
++            const vec4 by232 = load_b_vec4((j*p.batch_stride_b + b_offset + y2_idx) / 4 + 8);
++
++            const FLOAT_TYPE sx = dot(by10, qs0_lo4);
++            const FLOAT_TYPE sy = dot(by132, qs0_hi4);
++            const FLOAT_TYPE sz = dot(by20, qs64_lo4);
++            const FLOAT_TYPE sw = dot(by232, qs64_hi4);
+             const FLOAT_TYPE smin =
+-              fma(FLOAT_TYPE(by10.x) + FLOAT_TYPE(by10.y) + FLOAT_TYPE(by116.x) + FLOAT_TYPE(by116.y), sc2,
+-              fma(FLOAT_TYPE(by132.x) + FLOAT_TYPE(by132.y) + FLOAT_TYPE(by148.x) + FLOAT_TYPE(by148.y), sc3,
+-              fma(FLOAT_TYPE(by20.x) + FLOAT_TYPE(by20.y) + FLOAT_TYPE(by216.x) + FLOAT_TYPE(by216.y), sc6,
+-                  (FLOAT_TYPE(by232.x) + FLOAT_TYPE(by232.y) + FLOAT_TYPE(by248.x) + FLOAT_TYPE(by248.y)) * sc7)));
++                fma(dot(by10, vec4(1)), sc2, fma(dot(by132, vec4(1)), sc3, fma(dot(by20, vec4(1)), sc6, dot(by232, vec4(1)) * sc7)));
+             temp[j][n] = fma(dm.x, fma(sx, sc0, fma(sy, sc1, fma(sz, sc4, sw * sc5))), fma(-dm.y, smin, temp[j][n]));
+         }
+     }
+@@ -134,7 +82,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     const uint v_im = il / 2;  // 0 or 1. 0 computes 0,32 + 128,160, 1 computes 64,96 + 192,224
+     const uint v_in = il % 2;
+ 
+-    const uint l0 = 4*ir + 2*v_in;                   // 0...15
++    const uint l0 = 4 * (2 * ir + v_in);             // 0...28
+     const uint q_offset = 32*v_im + l0;
+     const uint y_offset = 64*v_im + l0;
+ 
+diff --git a/include/llama.h b/include/llama.h
+index ad6da2f12..0f1762b20 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -950,6 +950,10 @@ extern "C" {
+ // Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag.
+ #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
+ 
++// with LLAMA_STATE_SEQ_FLAGS_ON_DEVICE: which device-side storage to use (1..255), so that several states of one sequence
++// can be kept. 0 is the storage of the sequence itself. A storage is overwritten by the next save to it.
++#define LLAMA_STATE_SEQ_DEVICE_SLOT(n) ((uint32_t)(n) << 8)
++
+     typedef uint32_t llama_state_seq_flags;
+ 
+     LLAMA_API size_t llama_state_seq_get_size_ext(
+@@ -1127,6 +1131,17 @@ extern "C" {
+                              enum llama_process_type   type,
+                               struct llama_batch_ext * batch);
+ 
++    // Running ahead [EXPERIMENTAL]: when the last layers are local and the ones before them on an RPC device, the RPC device
++    // can compute its part of a guessed next batch while the current one is finished locally.
++    // `callback` is called during llama_process: with query = true it returns whether it has a guess, then it is called with
++    // query = false and can use other contexts and call llama_process_ahead once.
++    // The result is used if the next batch turns out to be the same, otherwise it is undone.
++    typedef bool (*llama_ahead_callback)(bool query, void * user_data);
++    LLAMA_API void llama_set_ahead_callback(struct llama_context * ctx, llama_ahead_callback callback, void * user_data);
++    // the tokens must follow the current batch, in one sequence, and have the same shape as the current batch
++    // returns 0 if the computation was started
++    LLAMA_API int32_t llama_process_ahead(struct llama_context * ctx, struct llama_batch_ext * batch);
++
+     // Set the number of threads used for decoding
+     // n_threads is the number of threads used for generation (single token)
+     // n_threads_batch is the number of threads used for prompt and batch processing (multiple tokens)
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 193b88631..cbc9bdede 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -7,6 +7,7 @@
+ #include "llama-batch.h"
+ #include "llama-io.h"
+ #include "llama-memory.h"
++#include "llama-memory-hybrid-idx.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
+@@ -14,6 +15,7 @@
+ #include "llama-sampler.h"
+ #include "llama.h"
+ 
++#include <fstream>
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
+@@ -701,6 +703,9 @@ llama_context::llama_context(
+ }
+ 
+ llama_context::~llama_context() {
++    if (sched) {
++        ggml_backend_sched_ahead_cancel(sched.get());
++    }
+     // wait for any pending asynchronous copies into the output buffers before they are freed
+     synchronize();
+ 
+@@ -1022,6 +1027,84 @@ void llama_context::sched_sync_family() {
+     }
+ }
+ 
++static int sched_pool_size() {
++    static const int    n        = getenv("LLAMA_SCHED_POOL") ? std::min(16, atoi(getenv("LLAMA_SCHED_POOL"))) : 8;
++    static const char * off_file = getenv("LLAMA_SCHED_POOL_OFF_FILE");
++    return off_file && std::ifstream(off_file).good() ? 0 : n;
++}
++
++void llama_context::sched_pool_swap(int i) {
++    if (i == sched_pool_cur) {
++        return;
++    }
++    // an early start belongs to the slot that made it; undo it, before another slot uses the recurrent state
++    ggml_backend_sched_ahead_cancel(sched.get());
++    // the slots share the compute buffers
++    ggml_backend_sched_synchronize(sched.get());
++
++    const auto swap_with = [&](sched_slot & slot) {
++        std::swap(sched,              slot.sched);
++        std::swap(gf_res_prev,        slot.gf_res_prev);
++        std::swap(gf_res_prev_active, slot.gf_res_prev_active);
++    };
++    if (sched_pool_cur >= 0) {
++        swap_with(sched_pool[sched_pool_cur]);
++    }
++    if (i >= 0) {
++        swap_with(sched_pool[i]);
++    }
++    sched_pool_cur = i;
++}
++
++void llama_context::sched_pool_clear() {
++    sched_pool_swap(-1);
++    sched_pool.clear();
++}
++
++void llama_context::sched_pool_select(uint32_t n_tokens, uint32_t n_outputs) {
++    const int n_slots = n_tokens <= SCHED_POOL_MAX_TOKENS && n_outputs > 0 && !moe_cache && !opt_ctx && !model.no_alloc() ? sched_pool_size() : 0;
++    if (n_slots <= 0) {
++        sched_pool_swap(-1);
++        return;
++    }
++    int best = -1;
++    for (int i = 0; i < (int) sched_pool.size() && best < 0; ++i) {
++        if (sched_pool[i].n_tokens == n_tokens && sched_pool[i].n_outputs == n_outputs) {
++            best = i;
++        }
++    }
++    if (best < 0) {
++        sched_pool_swap(-1);
++        if ((int) sched_pool.size() < n_slots) {
++            sched_slot slot;
++            slot.sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
++                        sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
++            ggml_backend_sched_set_copy_callback(slot.sched.get(), sched_copy_experts, this);
++            ggml_backend_sched_set_realloc_callback(slot.sched.get(), sched_graph_realloc, this);
++            if (ahead_callback) {
++                ggml_backend_sched_set_ahead_callback(slot.sched.get(), ahead_callback, ahead_user_data);
++            }
++            for (auto & res : slot.gf_res_prev) {
++                res = std::make_unique<llm_graph_result>(sched_params_cur.max_nodes);
++            }
++            sched_pool.push_back(std::move(slot));
++            best = (int) sched_pool.size() - 1;
++        } else {
++            best = 0;
++            for (int i = 1; i < (int) sched_pool.size(); ++i) {
++                if (sched_pool[i].last_used < sched_pool[best].last_used) {
++                    best = i;
++                }
++            }
++            sched_pool[best].gf_res_prev_active = nullptr;
++        }
++        sched_pool[best].n_tokens  = n_tokens;
++        sched_pool[best].n_outputs = n_outputs;
++    }
++    sched_pool[best].last_used = ++sched_pool_tick;
++    sched_pool_swap(best);
++}
++
+ void llama_context::sched_reserve() {
+     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
+     sched_sync_family();
+@@ -1032,6 +1115,8 @@ void llama_context::sched_reserve() {
+ 
+     sched_need_reserve = false;
+ 
++    sched_pool_clear();
++
+     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
+ 
+     synchronize();
+@@ -1339,6 +1424,8 @@ bool llama_context::memory_update(bool optimize) {
+                 }
+         }
+ 
++        sched_pool_clear();
++
+         // reset the previous graph results to make sure that they won't be reused
+         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
+         for (auto & res : gf_res_prev) {
+@@ -2182,6 +2269,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
++    // the draft head size is not part of the graph parameters
++    if (const int32_t n = llama_mtp_head_vocab(); n != mtp_head_vocab_prev) {
++        mtp_head_vocab_prev = n;
++        sched_pool_clear();
++        gf_res_prev_active = nullptr;
++    }
++
++    sched_pool_select(ubatch.n_tokens, n_outputs);
++
+     auto * res = get_gf_res_prev();
+     auto * gf  = res->get_gf();
+ 
+@@ -2257,6 +2353,125 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     return res;
+ }
+ 
++void llama_context::set_ahead_callback(llama_ahead_callback callback, void * user_data) {
++    ggml_backend_sched_ahead_cancel(sched.get()); // only the current scheduler can have one pending
++    ahead_callback  = callback;
++    ahead_user_data = user_data;
++    ggml_backend_sched_set_ahead_callback(sched.get(), callback, user_data);
++    for (auto & slot : sched_pool) {
++        if (slot.sched) {
++            ggml_backend_sched_set_ahead_callback(slot.sched.get(), callback, user_data);
++        }
++    }
++}
++
++bool llama_context::ahead_init(ggml_backend_t backend) {
++    if (ahead_snapshot || ahead_failed) {
++        return !ahead_failed;
++    }
++    ahead_failed = true;
++
++    const auto * recr = static_cast<llama_memory_hybrid_idx *>(memory.get())->get_mem_recr();
++    auto * buft = ggml_backend_get_default_buffer_type(backend);
++
++    std::vector<ggml_tensor *> tensors;
++    for (const auto * l : { &recr->r_l, &recr->s_l, &recr->p_l, &recr->spk_l, &recr->spv_l, &recr->spgb_l }) {
++        for (auto * t : *l) {
++            if (t && t->buffer && ggml_backend_buffer_get_type(t->buffer) == buft) {
++                tensors.push_back(t);
++            }
++        }
++    }
++    if (tensors.empty()) {
++        LLAMA_LOG_WARN("%s: no recurrent state on the remote device, not running ahead\n", __func__);
++        return false;
++    }
++    ggml_init_params params = {
++        /*.mem_size   =*/ 3*tensors.size()*ggml_tensor_overhead() + 2*ggml_graph_overhead_custom(2*tensors.size() + 8, false),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ahead_ctx.reset(ggml_init(params));
++    std::vector<ggml_tensor *> copies;
++    for (auto * t : tensors) {
++        copies.push_back(ggml_dup_tensor(ahead_ctx.get(), t));
++    }
++    ahead_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ahead_ctx.get(), buft));
++    if (!ahead_buf) {
++        LLAMA_LOG_WARN("%s: no memory for the copy of the recurrent state, not running ahead\n", __func__);
++        return false;
++    }
++    auto * gs = ggml_new_graph_custom(ahead_ctx.get(), 2*tensors.size() + 8, false);
++    auto * gr = ggml_new_graph_custom(ahead_ctx.get(), 2*tensors.size() + 8, false);
++    for (size_t i = 0; i < tensors.size(); ++i) {
++        ggml_build_forward_expand(gs, ggml_cpy(ahead_ctx.get(), tensors[i], copies[i]));
++        ggml_build_forward_expand(gr, ggml_cpy(ahead_ctx.get(), copies[i], tensors[i]));
++    }
++    for (auto * g : { gs, gr }) {
++        for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
++            ggml_backend_view_init(ggml_graph_node(g, i));
++        }
++    }
++    LLAMA_LOG_INFO("%s: running ahead on %s, copy of the recurrent state: %.1f MiB\n", __func__,
++            ggml_backend_name(backend), ggml_backend_buffer_get_size(ahead_buf.get())/1024.0/1024.0);
++    ahead_snapshot = gs;
++    ahead_restore  = gr;
++    ahead_failed   = false;
++    return true;
++}
++
++// called from within decode(), while the remote device computes: everything that decode() still needs must be left as it is
++int llama_context::decode_ahead(const llama_batch_ext & batch_inp) {
++    ggml_backend_t remote = ggml_backend_sched_ahead_backend(sched.get());
++    auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
++    if (!remote || !mem || cparams.embeddings || !sampling.samplers.empty() || batch_inp.tokens.empty() || !ahead_init(remote)) {
++        return -1;
++    }
++    auto * res = get_gf_res_prev();
++    if (graph_reuse_disable || gf_res_prev_active != res) {
++        return -1;
++    }
++
++    if (!ahead_balloc) {
++        ahead_balloc = std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(), llm_arch_supports_mixed_batch(model.arch));
++    }
++    if (!ahead_balloc->init(batch_inp, model.vocab, false)) {
++        return -1;
++    }
++
++    const auto & b = ahead_balloc->get_batch();
++    const llama_seq_id seq_id = b.seq_id[0][0];
++    const llama_pos    p0     = b.pos[0];
++    if (memory->seq_pos_max(seq_id) + 1 != p0) {
++        return -1;
++    }
++
++    const auto n_outputs_cur = n_outputs;
++
++    auto guess = mem->guess_begin(seq_id, p0);
++    int ret = -1;
++    {
++        auto mctx = memory->init_batch(*ahead_balloc, cparams.n_ubatch, false);
++        if (mctx && mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS) {
++            const auto & ubatch = mctx->get_ubatch();
++            n_outputs = ahead_balloc->get_n_outputs();
++            if (ubatch.n_tokens == ahead_balloc->get_n_tokens() && mctx->apply()) {
++                const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
++                if (res->can_reuse(gparams)) {
++                    res->set_inputs(&ubatch);
++                    if (ggml_backend_sched_compute_ahead(sched.get(), ahead_snapshot, ahead_restore)) {
++                        ret = 0;
++                    }
++                }
++            }
++        }
++    }
++    mem->guess_end(seq_id, p0, std::move(guess));
++    n_outputs = n_outputs_cur;
++
++    return ret;
++}
++
+ int llama_context::encode(const llama_batch_ext & batch_inp) {
+     if (batch_inp.tokens.empty()) {
+         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
+@@ -3424,6 +3639,8 @@ ggml_cgraph * llama_context::graph_reserve(
+         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
+     }
+ 
++    sched_pool_swap(-1);
++
+     ggml_backend_sched_reset(sched.get());
+ 
+     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
+@@ -4336,7 +4553,15 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
+ 
+ static constexpr uint32_t io_magic = 0xaf143cd8;
+ 
++// the key of the device storage selected by the flags: the sequence, or a value that is no sequence id for the numbered slots
++static llama_seq_id state_seq_device_key(llama_seq_id seq_id, llama_state_seq_flags & flags) {
++    const uint32_t slot = flags >> 8;
++    flags &= 0xff;
++    return slot == 0 ? seq_id : -1000 - (llama_seq_id) slot;
++}
++
+ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
++    state_seq_device_key(seq_id, flags);
+     llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+     try {
+         io.write(&io_magic, sizeof(io_magic));
+@@ -4350,16 +4575,19 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
+ }
+ 
+ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
++    // the header stores the key, state_seq_set_data finds the storage by it
++    const llama_seq_id key = state_seq_device_key(seq_id, flags);
++
+     std::unique_ptr<llama_io_write_i> io;
+     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+-        io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
++        io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[key]);
+     } else {
+         io = std::make_unique<llama_io_write_host>(dst, size);
+     }
+ 
+     try {
+         io->write(&io_magic, sizeof(io_magic));
+-        io->write(&seq_id, sizeof(seq_id));
++        io->write(&key, sizeof(key));
+ 
+         return state_seq_write_data(*io, seq_id, flags);
+     } catch (const std::exception & err) {
+@@ -4369,6 +4597,8 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
+ }
+ 
+ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
++    state_seq_device_key(seq_id, flags); // the storage is found by the key in the data
++
+     std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size);
+ 
+     try {
+@@ -4543,6 +4773,8 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
+ }
+ 
+ size_t llama_context::state_write_data(llama_io_write_i & io) {
++    ggml_backend_sched_ahead_cancel(sched.get()); // the state on the remote device must be the real one
++
+     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
+ 
+     // write model info
+@@ -4563,6 +4795,8 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
+ }
+ 
+ size_t llama_context::state_read_data(llama_io_read_i & io) {
++    ggml_backend_sched_ahead_cancel(sched.get()); // the state on the remote device must be the real one
++
+     LLAMA_LOG_DEBUG("%s: reading state\n", __func__);
+ 
+     // read model info
+@@ -4589,6 +4823,8 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
+ }
+ 
+ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
++    ggml_backend_sched_ahead_cancel(sched.get()); // the state on the remote device must be the real one
++
+     if (memory) {
+         memory->state_write(io, seq_id, flags);
+     }
+@@ -4597,6 +4833,8 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
+ }
+ 
+ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
++    ggml_backend_sched_ahead_cancel(sched.get()); // the state on the remote device must be the real one
++
+     if (memory) {
+         memory->state_read(io, seq_id, flags);
+     }
+@@ -5687,6 +5925,14 @@ void llama_opt_epoch(
+         callback_eval);
+ }
+ 
++void llama_set_ahead_callback(llama_context * ctx, llama_ahead_callback callback, void * user_data) {
++    ctx->set_ahead_callback(callback, user_data);
++}
++
++int32_t llama_process_ahead(llama_context * ctx, llama_batch_ext * batch) {
++    return ctx->decode_ahead(*batch);
++}
++
+ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {
+     switch (type) {
+         case LLAMA_PROCESS_TYPE_ENCODE: return ctx->encode(*batch);
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3a6bb23ae..1cd11fe48 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -42,6 +42,9 @@ struct llama_memory_buffer {
+ 
+ using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
+ 
++// see models/qwen4exp.cpp
++int32_t llama_mtp_head_vocab();
++
+ struct llama_context {
+     // init scheduler and compute buffers, reserve worst-case graphs
+     llama_context(
+@@ -167,6 +170,10 @@ struct llama_context {
+     int encode(const llama_batch_ext & batch_inp);
+     int decode(const llama_batch_ext & batch_inp);
+ 
++    // see llama_set_ahead_callback
++    void set_ahead_callback(llama_ahead_callback callback, void * user_data);
++    int  decode_ahead(const llama_batch_ext & batch_inp);
++
+     // compat version
+     int encode(const llama_batch & batch_inp);
+     int decode(const llama_batch & batch_inp);
+@@ -417,6 +424,18 @@ private:
+     // reuse the batch_allocr to avoid unnecessary memory allocations
+     std::unique_ptr<llama_batch_allocr> balloc;
+ 
++    // running ahead: copy of the recurrent state on the remote device, which a guessed batch overwrites
++    bool ahead_init(ggml_backend_t backend);
++
++    std::unique_ptr<llama_batch_allocr> ahead_balloc;
++    ggml_context_ptr        ahead_ctx;
++    ggml_backend_buffer_ptr ahead_buf;
++    ggml_cgraph *           ahead_snapshot = nullptr;
++    ggml_cgraph *           ahead_restore  = nullptr;
++    bool                    ahead_failed   = false;
++    llama_ahead_callback    ahead_callback  = nullptr; // for the schedulers of the pool
++    void *                  ahead_user_data = nullptr;
++
+     uint32_t n_input_tensors = 0; // number of tensors marked as input during the last graph reserve
+     uint32_t n_outputs = 0; // number of actually-used outputs in the current ubatch or last logical batch
+ 
+@@ -493,6 +512,28 @@ private:
+ 
+     llm_graph_result * gf_res_prev_active = nullptr;
+ 
++    // Small batches (generation, speculative drafts) come in a few sizes that alternate. Each size keeps its own scheduler,
++    // a child that shares the compute buffers, and its own graph, so that a change of size does not rebuild the graph.
++    // The selected slot is swapped with sched, gf_res_prev and gf_res_prev_active, all other code only sees those.
++    // LLAMA_SCHED_POOL=N sets the number of slots (0 = off), LLAMA_SCHED_POOL_OFF_FILE turns it off while the file exists.
++    struct sched_slot {
++        uint32_t n_tokens  = 0;
++        uint32_t n_outputs = 0;
++        uint64_t last_used = 0;
++        ggml_backend_sched_ptr              sched;
++        std::array<llm_graph_result_ptr, 2> gf_res_prev;
++        llm_graph_result *                  gf_res_prev_active = nullptr;
++    };
++    static constexpr uint32_t SCHED_POOL_MAX_TOKENS = 16;
++    std::vector<sched_slot> sched_pool;
++    int      sched_pool_cur  = -1; // the slot that is swapped in
++    uint64_t sched_pool_tick = 0;
++    int32_t  mtp_head_vocab_prev = -1;
++
++    void sched_pool_swap(int i);                            // -1: the main scheduler
++    void sched_pool_select(uint32_t n_tokens, uint32_t n_outputs);
++    void sched_pool_clear();
++
+     // host buffer for the model output (logits and embeddings)
+     ggml_backend_buffer_ptr buf_output;
+ 
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 0e26705df..526c5ddd2 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -187,6 +187,38 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
+     return p0;
+ }
+ 
++llama_memory_hybrid_idx::guess_state llama_memory_hybrid_idx::guess_begin(llama_seq_id seq_id, llama_pos p0) {
++    const auto * recr = get_mem_recr();
++    guess_state st = { recr->cells, recr->rs_idx, recr->head, recr->used, recr->n, recr->rs_z, mem_idx_stale };
++
++    // as after the current batch and a seq_rm that removes nothing
++    mem_idx_stale_clear();
++    if (mem_idx) {
++        mem_idx_stale_set(seq_id, mem_idx_stale_pos(seq_id, p0));
++    }
++    return st;
++}
++
++void llama_memory_hybrid_idx::guess_end(llama_seq_id seq_id, llama_pos p0, guess_state && st) {
++    auto * recr = get_mem_recr();
++    recr->cells  = std::move(st.cells);
++    recr->rs_idx = std::move(st.rs_idx);
++    recr->head   = st.head;
++    recr->used   = st.used;
++    recr->n      = st.n;
++    recr->rs_z   = st.rs_z;
++
++    get_mem_attn()->seq_rm(seq_id, p0, -1);
++    if (mem_idx) {
++        mem_idx->seq_rm(seq_id, p0, -1);
++        // cut the pool layout now, the next batch may not know that it has to
++        mem_idx_stale_clear();
++        mem_idx_stale_set(seq_id, mem_idx_stale_pos(seq_id, p0));
++        kpool_layout_update();
++    }
++    mem_idx_stale = st.stale;
++}
++
+ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+     // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
+     if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index a53ae747b..21ad837e0 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -121,6 +121,18 @@ public:
+     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
+     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
+ 
++    // For a batch that is only guessed: begin() before init_batch() and apply() of the guess, end() makes the memory
++    // forget it. In between the memory is as after a batch that was accepted up to p0. Only the metadata is restored.
++    struct guess_state {
++        std::vector<llama_memory_recurrent::mem_cell> cells;
++        std::vector<uint32_t> rs_idx;
++        uint32_t head, used, n;
++        int32_t  rs_z;
++        stale_pos_t stale;
++    };
++    guess_state guess_begin(llama_seq_id seq_id, llama_pos p0);
++    void        guess_end  (llama_seq_id seq_id, llama_pos p0, guess_state && st);
++
+ private:
+     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
+     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 3a653fe38..45c2c3ec2 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1,4 +1,7 @@
+ #include "models.h"
++
++#include <cstdlib>
++#include <fstream>
+ #include "llama-impl.h"
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+@@ -638,6 +641,14 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     res->t_logits = cur;
+ }
+ 
++// With LLAMA_MTP_HEAD_VOCAB=N the drafts only consider the first N tokens. BPE ids are roughly sorted by frequency, and the
++// target still checks every draft against the whole vocabulary. LLAMA_MTP_HEAD_VOCAB_OFF_FILE: off while the file exists.
++int32_t llama_mtp_head_vocab() {
++    static const int32_t n        = getenv("LLAMA_MTP_HEAD_VOCAB") ? atoi(getenv("LLAMA_MTP_HEAD_VOCAB")) : 0;
++    static const char *  off_file = getenv("LLAMA_MTP_HEAD_VOCAB_OFF_FILE");
++    return off_file && std::ifstream(off_file).good() ? 0 : n;
++}
++
+ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     graph(params, no_build{}) {
+     GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
+@@ -728,7 +739,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    // the backend samplers take any number of candidates, the raw logits must cover the vocabulary
++    ggml_tensor * output = model.output;
++    if (const int64_t n = llama_mtp_head_vocab(); n > 0 && n < output->ne[1] && !samplers.empty()) {
++        output = ggml_view_2d(ctx0, output, output->ne[0], n, output->nb[1], 0);
++    }
++    cur = build_lora_mm(output, cur);
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
+diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
+index c4ae98f33..43daa9832 100644
+--- a/tests/test-backend-ops/gemm.cpp
++++ b/tests/test-backend-ops/gemm.cpp
+@@ -950,6 +950,17 @@ static const ggml_type other_types[] = {
+ #endif
+ 
+ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
++    // several columns share the weights (short verify batches)
++    for (ggml_type type : {GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_F32}) {
++        for (int64_t n : {1, 2, 3, 4}) {
++            for (int64_t m : {12, 64, 259, 2056, 2304}) {
++                for (int64_t k : {256, 1024, 2048, 2304, 4096}) {
++                    test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
++                }
++            }
++        }
++    }
++
+     // tiny inner dimension, e.g. NemoChonk hyper-connection read [3,1], mix [3,3], write [1,3]
+     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+         for (int64_t k : {1, 2, 3, 5, 8}) {
+@@ -2042,6 +2053,17 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+ #endif
+ 
+ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
++    // short verify batches of Qwen4-35B-A3B
++    for (int64_t n : {1, 2, 3, 4}) {
++        for (auto [type, m, k] : std::initializer_list<std::tuple<ggml_type, int64_t, int64_t>>{
++                { GGML_TYPE_Q5_K, 12288, 2048 }, { GGML_TYPE_Q8_0, 2048, 4096 }, { GGML_TYPE_Q8_0, 260, 8192 }, { GGML_TYPE_Q8_0, 512, 2048 },
++                { GGML_TYPE_Q8_0, 2048, 512 }, { GGML_TYPE_Q8_0, 64, 2048 }, { GGML_TYPE_Q6_K, 8192, 256 }, { GGML_TYPE_F32, 256, 2048 },
++                { GGML_TYPE_F32, 1, 2048 }, { GGML_TYPE_BF16, 512, 2048 }, { GGML_TYPE_BF16, 128, 2048 },
++                { GGML_TYPE_BF16, 2048, 2048 }, { GGML_TYPE_BF16, 8192, 2048 } }) {
++            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
++        }
++    }
++
+     // NemoChonk hyper-connection shapes: n = n_embd (3072) x n_tokens (1 = decode, 512 = one prefill ubatch)
+     for (int64_t n : {3072, 3072*512}) {
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 1, n, 3, {1, 1}, {1, 1})); // read
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index f554d7ff6..024279c3c 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -785,6 +785,8 @@ struct server_slot {
+ 
+             t_last_used = ggml_time_us();
+ 
++            common_speculative_flush(spec, id);
++
+             state = SLOT_STATE_IDLE;
+ 
+             // do not keep context of the child slots - the parent's context is enough
+@@ -2975,6 +2977,55 @@ private:
+         return true;
+     }
+ 
++    // Checkpoints kept in device memory: saving and restoring them copies on the device, which matters when the
++    // device is behind a network. LLAMA_CKPT_DEVICE sets how many (default 0: all in host memory).
++    std::vector<std::weak_ptr<const int>> ckpt_device_slots;
++
++    std::shared_ptr<const int> ckpt_device_slot_find() {
++        for (size_t i = 0; i < ckpt_device_slots.size(); i++) {
++            if (ckpt_device_slots[i].expired()) {
++                auto res = std::make_shared<const int>((int) i + 1);
++                ckpt_device_slots[i] = res;
++                return res;
++            }
++        }
++        return nullptr;
++    }
++
++    // nullptr if the checkpoint has to go to host memory
++    std::shared_ptr<const int> ckpt_device_slot_acquire(server_slot & slot) {
++        static const int  n_max    = getenv("LLAMA_CKPT_DEVICE") ? std::clamp(atoi(getenv("LLAMA_CKPT_DEVICE")), 0, 255) : 0;
++        static const char * off_file = getenv("LLAMA_CKPT_DEVICE_OFF_FILE"); // for A/B tests: off while this file exists
++        if (n_max == 0 || (off_file && std::ifstream(off_file).good())) {
++            return nullptr;
++        }
++        ckpt_device_slots.resize(n_max);
++
++        auto res = ckpt_device_slot_find();
++
++        // take the storage of saved prompts first, the least recently used ones are at the front
++        if (!res && prompt_cache) {
++            for (auto & state : prompt_cache->states) {
++                state.prompt.checkpoints.remove_if([](const auto & ckpt) { return ckpt->device_slot != nullptr; });
++                if ((res = ckpt_device_slot_find())) {
++                    SLT_TRC(slot, "%s", "dropped the on-device checkpoints of a saved prompt\n");
++                    return res;
++                }
++            }
++        }
++        // then the oldest one of this prompt
++        for (auto it = slot.prompt.checkpoints.begin(); !res && it != slot.prompt.checkpoints.end(); ) {
++            if ((*it)->device_slot) {
++                SLT_TRC(slot, "dropping the oldest on-device checkpoint (n_tokens = %" PRId64 ")\n", (*it)->n_tokens);
++                it  = slot.prompt.checkpoints.erase(it);
++                res = ckpt_device_slot_find();
++            } else {
++                ++it;
++            }
++        }
++        return res;
++    }
++
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+         const int id_task = slot.task->id;
+@@ -3040,8 +3091,15 @@ private:
+         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
+         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
+ 
++        const int64_t t_ckpt_start = ggml_time_us();
++
++        cur.device_slot = ckpt_device_slot_acquire(slot);
+         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++        if (getenv("GGML_SCHED_TRACE")) {
++            fprintf(stderr, "[ckpt] saved at %lld tokens, %s, %.1f MiB in host memory, took %.1f ms\n", (long long) cur.n_tokens,
++                    cur.device_slot ? "on device" : "host", cur.size()/1024.0/1024.0, (ggml_time_us() - t_ckpt_start)/1000.0);
++        }
+         // stash the draft's speculative state with the checkpoint
+         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+ 
+@@ -3104,12 +3162,17 @@ private:
+         }
+         const uint32_t magic   = SLOT_CKPT_MAGIC;
+         const uint32_t version = SLOT_CKPT_VERSION;
+-        const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
++        // the ones in device memory cannot be written
++        const uint32_t count   = (uint32_t) std::count_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
++                [](const auto & ckpt) { return !ckpt->device_slot; });
+         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+         ckpt_write(ofs, &version, sizeof(version), n_written);
+         ckpt_write(ofs, &count,   sizeof(count),   n_written);
+         for (const auto & ckpt : slot.prompt.checkpoints) {
+             const auto & cur = *ckpt;
++            if (cur.device_slot) {
++                continue;
++            }
+             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
+             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
+             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
+@@ -5343,7 +5406,10 @@ private:
+ 
+             // verify and try to accept the draft
+             {
+-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
++                // only a checkpoint restore goes back to the sampler state from before the draft
++                const bool may_restore = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
++                common_sampler_ptr smpl_save(may_restore || !common_sampler_fast_enabled() ? common_sampler_clone(slot.smpl.get()) : nullptr);
+ 
+                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
+                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
