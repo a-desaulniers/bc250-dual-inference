@@ -34,9 +34,11 @@ Upstream's Vulkan graph replay costs about 5% here, so the scripts turn it off w
 | **Overlap.** On long prompts, both boards work at the same time on different batches. | on; `GGML_SCHED_OVERLAP=0` turns it off; needs a large `-b` | about 30% faster |
 | **Checkpoints on the boards.** The model's state is saved in GPU memory on each board instead of being copied over the network. | `LLAMA_CKPT_DEVICE=4` | Follow-ups start after 0.3 s instead of 1.5 s |
 
-## Bug fix
+## Bug fixes
 
-Stock `ggml-rpc-server` dies without a message if the main board's `llama-server` is killed while the second board is sending it data (an unhandled `SIGPIPE`). The patch fixes that, so the second board stays up and takes the next connection.
+**Images no longer slow down everything after them.** When an image arrives, llama.cpp switches to a compute graph that takes the image data directly on the first GPU, and it never switches back. With the layers split over RPC, all later text then ran on that graph: prompts fell from 656 to 377 tok/s and replies from 103 to 89, until the server was restarted. The patch returns to the normal graph with the next text batch (`src/llama-context.cpp`). After images, speeds now stay at about 660 and 103 tok/s.
+
+**The second board survives a killed server.** Stock `ggml-rpc-server` dies without a message if the main board's `llama-server` is killed while the second board is sending it data (an unhandled `SIGPIPE`). The patch fixes that, so the second board stays up and takes the next connection.
 
 ## Accuracy
 
@@ -59,7 +61,8 @@ After a stopped reply, a later greedy reply can be worded differently with early
 - A ready-made tuned MTP layer
 - DFlash2 drafting instead of MTP: 45.5 tok/s against 48.0 on a stock build
 - Wider fused expert kernels, and three attempts at a faster q5_K kernel, which is limited by calculation rather than memory
-- 2000 MHz on the main board: too hot with this cooling
+- 2000 MHz on the main board: too hot with this cooling (1850 MHz is fine, see the [README](../README.md#8-optional-run-at-1850-mhz))
+- Reserving the 512 MiB of dedicated memory for the text model
 
 ## Origins
 

@@ -2,27 +2,27 @@
 
 This is how I run Qwen4-35B-A3B at home on two AMD BC-250s. The model is too big for one board, so it's split across both, and they talk to each other over a normal gigabit network cable.
 
-**Generation runs at 75 to 92 tok/s with a 128K context.**
+**Generation runs at 93 to 99 tok/s with a 128K context.**
 
 ![Generation speed, stock and patched](docs/img/speed-patched.svg)
 
-With the same model, prompts, and clock speed, this is 1.5 to 1.75 times the speed of unmodified llama.cpp. Splitting a model over a network normally costs speed, because each board sits idle while the other works. The patch recovers much of that lost time by letting the two boards work at once.
+Most of this comes from the llama.cpp patch in this repository: at the same clock speed, it is about 1.7 times as fast as unmodified llama.cpp. Splitting a model over a network normally costs speed, because each board sits idle while the other works. The patch recovers much of that lost time by letting the two boards work at once. Raising the GPU clock from 1500 to 1850 MHz adds about 10% more.
 
 To build the same system, start at [Setup](#setup). The individual changes and their measured effects are described in [docs/llama-cpp-changes.md](docs/llama-cpp-changes.md).
 
 ## Results
 
-| Test | Result | Compared with unmodified llama.cpp |
-|---|---|---|
-| 12 short prompts, temperature 0 | **92.2 tok/s** | +75% |
-| The same prompts, temperature 1 | **87.5 tok/s** | +69% |
-| Longer chats with reasoning enabled, temperature 1 | **75.1 tok/s** | +54% |
-| Prompt processing, about 6K tokens | **651 tok/s** | +58% |
-| Wait before a follow-up reply | **about 0.4 s** | 1.7 s before |
+| Test | 1850 MHz | 1500 MHz | Unmodified llama.cpp, 1500 MHz |
+|---|---|---|---|
+| 12 short prompts, temperature 0 | **98.7 tok/s** | 90.0 | 52.8 |
+| The same prompts, temperature 1 | **95.0 tok/s** | 87.2 | 51.9 |
+| Longer chats with reasoning enabled, temperature 1 | **92.8 tok/s** | 84.7 | 48.8 |
+| Prompt processing, about 6K tokens | **752 tok/s** | 651 | 412 |
+| Wait before a follow-up reply | **about 0.35 s** | 0.35 s | 1.7 s |
 
 The longer chats begin with a document and continue for six messages, reaching about 5.4K tokens.
 
-Speed depends on how predictable the text is: code is generated quickly, creative writing more slowly. In ordinary chats, most of my replies fell between 65 and 100 tok/s. The first few replies after a restart are slower while the system warms up, and results shift by 1 to 2% each time the model is reloaded.
+Speed depends on how predictable the text is: code is generated quickly, creative writing more slowly. In my tests at 1850 MHz, single replies ranged from 72 to 121 tok/s. The first few replies after a restart are slower while the system warms up, and results shift by 1 to 2% each time the model is reloaded.
 
 ### Where the speed comes from
 
@@ -30,7 +30,7 @@ When a model is split across two boards, each step passes through the second boa
 
 ![What both boards do during five steps](docs/img/timeline-patched.svg)
 
-A correct prediction shortens the step from about 25.5 ms to 16 ms; an incorrect one is discarded, and the step starts again. Only about a third of the predictions are correct, yet that is enough to matter, because the second board would otherwise have been idle.
+At 1500 MHz, a correct prediction shortens the step from about 25.5 ms to 16 ms; an incorrect one is discarded, and the step starts again. Only about a third of the predictions are correct, yet that is enough to matter, because the second board would otherwise have been idle.
 
 The figure shows a real excerpt from the scheduler's log. The main board's times are measured, while the end of each early start is estimated from the length of a normal step.
 
@@ -48,7 +48,7 @@ These checks have limits: they cover one model on one pair of boards, and 15 pro
 
 ### Standard benchmark (`llama-bench`)
 
-| Test | tok/s |
+| Test, at 1500 MHz | tok/s |
 |---|---|
 | pp512 | **477 ± 2.8** |
 | tg128 | **62.3 ± 0.6** |
@@ -69,7 +69,7 @@ These figures are lower than those above because `llama-bench` measures the mode
 |---|---|
 | Board | AMD BC-250 (Cyan Skillfish APU, gfx1013), BIOS P3.00 |
 | CPU | 8 Zen 2 cores / 16 threads (unlocked from 6c/12t) |
-| GPU | 40 RDNA2 CUs (unlocked from 24), locked at 1500 MHz |
+| GPU | 40 RDNA2 CUs (unlocked from 24), at 1850 MHz while the server runs |
 | Memory | 16 GB GDDR6, shared between CPU and GPU (512 MiB VRAM carve-out) |
 | Model share | 55% of the layers on the second board, 45% on the main board |
 
@@ -84,7 +84,7 @@ Memory is the main constraint of this setup, as the figure shows.
 - **OS:** [CachyOS](https://cachyos.org) with the [`linux-cachyos-bc250`](https://github.com/MastaG/linux-cachyos-bc250) kernel and its patched Mesa
 - **40 CU unlock:** applied by the kernel at boot (`amdgpu.bc250_cc_wgp_mask`), so both Vulkan and ROCm see all 40 CUs
 - **8-core telemetry fix:** [`bc250-smu-unlock`](https://github.com/rw-r-r-0644/bc250-smu-unlock), reapplied at every boot (see [step 2](#2-8-core-boards-fix-the-telemetry))
-- **GPU governor:** [`cyan-skillfish-governor-smu`](https://github.com/filippor/cyan-skillfish-governor) 0.4.15, used to lock both GPUs at 1500 MHz
+- **GPU governor:** [`cyan-skillfish-governor-smu`](https://github.com/filippor/cyan-skillfish-governor) 0.4.15, used to lock both GPUs at a fixed clock
 - **Inference:** [llama.cpp](https://github.com/ggml-org/llama.cpp), Vulkan (RADV) backend, with RPC to the second board. Both boards run upstream `1d113fe07` with [the patch](patches/); the comparison figures come from unmodified `8ea3a8cca`
 - **Model:** [Huihui Qwen4-35B-A3B abliterated](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF), in Unsloth's UD-IQ4_XS quant (about 30 GiB). It is a mixture of experts: only 3B of its 35B parameters are active for each token
 - **Extras:** image input, MCP tools in the web UI, and an OpenAI- and Anthropic-compatible API, which I use with [Cline](https://github.com/cline/cline)
@@ -99,6 +99,7 @@ Memory is the main constraint of this setup, as the figure shows.
 | [`docs/charts.py`](docs/charts.py) | Draws most of the charts in this README |
 | [`docs/llama-cpp-changes.md`](docs/llama-cpp-changes.md) | What each part of the patch does, its measured effect, and what did not help |
 | [`scripts/gpu-clock.sh`](scripts/gpu-clock.sh) | Locks (or unlocks) the GPU clock on both boards |
+| [`scripts/clock-guard.py`](scripts/clock-guard.py), [`scripts/board-guard.sh`](scripts/board-guard.sh) | Run both boards at 1850 MHz while watching their temperatures (see [step 8](#8-optional-run-at-1850-mhz)) |
 | [`scripts/smu-telemetry-boot.sh`](scripts/smu-telemetry-boot.sh), [`config/bc250-smu-telemetry.service`](config/bc250-smu-telemetry.service) | Reapply the 8-core telemetry fix at boot |
 | [`config/cyan-skillfish-governor-smu.toml`](config/cyan-skillfish-governor-smu.toml) | GPU governor configuration |
 | [`config/qwen4-emdash-token-ids.txt`](config/qwen4-emdash-token-ids.txt) | Token ids banned so that the model never writes an em dash |
@@ -207,7 +208,7 @@ sudo systemctl restart cyan-skillfish-governor-smu
 cyan-skillfish-performance-mode --fixed-frequency 1500
 ```
 
-This step matters more than it appears to. Without the lock, the governor lowers the clock whenever one board waits for the other, and correcting that was one of the largest early gains. Higher clocks are possible, but at 2000 MHz my main board rose from 64 to 83 °C in two minutes at 167 W, so monitor temperatures before going beyond 1500 MHz.
+This step matters more than it appears to. Without the lock, the governor lowers the clock whenever one board waits for the other, and correcting that was one of the largest early gains. Begin at 1500 MHz; once everything works, [step 8](#8-optional-run-at-1850-mhz) covers higher clocks.
 
 The start script locks both boards automatically, provided the main board can log in to the second with an SSH key:
 
@@ -302,7 +303,7 @@ curl -s http://localhost:8080/v1/chat/completions \
   | grep -o '"predicted_per_second":[0-9.]*'
 ```
 
-Run the second command two or three times, because the first reply is always slow. Expect roughly 65 to 100 tok/s, depending on the text.
+Run the second command two or three times, because the first reply is always slow. At 1500 MHz, expect roughly 65 to 105 tok/s, depending on the text.
 
 Then open `http://<main-board-ip>:8080` in a browser and enter the key in the settings. If the page does not open from another computer, allow TCP port 8080 in the main board's firewall.
 
@@ -314,6 +315,20 @@ The most common problems have simple causes:
 | Much slower than expected | The clock lock failed (the start script prints a warning), or not all 40 CUs are active |
 | Out of memory while loading | The `ttm` options are not active, or another program is using memory. Setting `MMPROJ=` (empty) disables image support and frees some |
 | Errors or nonsense output after an update | The two boards are running different builds |
+
+### 8. Optional: run at 1850 MHz
+
+This makes everything about 10% faster and does not change the answers: in a 10-minute test, all 92 replies matched the ones from 1500 MHz exactly. It also adds heat, so check your cooling first.
+
+Run this on the main board itself, not inside the container, while the server is running:
+
+```bash
+SECOND_BOARD=<user>@<second-board-ip> scripts/clock-guard.py 1850
+```
+
+The script raises both boards to 1850 MHz and reads their temperatures every second. If a GPU reaches 80 °C or a CPU reaches 88 °C, both boards return to 1500 MHz and stay there until the server is restarted. Each board watches itself as well, so it also slows down if the network connection fails or the script is killed. `HEAT_GPU` and `HEAT_CPU` change the limits.
+
+I would not go further. At 2000 MHz, my main board rose from 64 to 83 °C in two minutes at 167 W.
 
 ### Running it without the patch
 
@@ -354,7 +369,8 @@ To use unmodified llama.cpp, build it the same way without `git apply` on both b
 | 42 | MTP speculative decoding |
 | 46.4 | 1500 MHz clock lock on both boards |
 | 47.8 | CachyOS with the `linux-cachyos-bc250` kernel |
-| **78.9** | The patch in this repository |
+| 78.9 | The patch in this repository |
+| **85.9** | 1850 MHz on both boards |
 
 Every figure comes from the same test, [`bench/bench.py`](bench/bench.py): three prompts, run immediately after a fresh start. Because it includes the slow first replies, the final figure is lower than those at the top of the page.
 
@@ -362,9 +378,9 @@ Every figure comes from the same test, [`bench/bench.py`](bench/bench.py): three
 
 ![Main board power and energy per token](docs/img/power.svg)
 
-During generation, the main board's chip draws about 75 W, which is 6 W more than without the patch: the CPUs keep polling for work instead of sleeping. Yet because each reply finishes much sooner, the energy per token falls by about 30%. These figures cover only the main board, since the power sensor on my second board always reads 0 W.
+During generation, the main board's chip draws about 83 W at 1500 MHz, compared with 69 W for unmodified llama.cpp, because it spends less time waiting. Each reply finishes much sooner, however, so the energy per token still falls by about 30%. At 1850 MHz the chip draws 96 W, and each token takes about 6% more energy than at 1500 MHz. These figures cover only the main board, since the power sensor on my second board always reads 0 W.
 
-In the heaviest tests, the main board reached 64 °C and the second board's CPU reached 80 °C. All of these are chip-level readings, so power at the wall is higher. Idle power remains at 53 W because the GPU clock stays locked; release the lock if the server will be unused for a while.
+At 1850 MHz, the main board reached 70 °C on the GPU and 67 °C on the CPU. The second board runs hotter: 67 °C on the GPU and 85 °C on the CPU, which is only 3 °C below the cutoff, so it would benefit from better cooling. All of these are chip-level readings, and power at the wall is higher. Because the clock stays locked, the main board draws 62 W even when idle (53 W at 1500 MHz), so stop the server if it will be unused for a while.
 
 ## Known pitfalls
 

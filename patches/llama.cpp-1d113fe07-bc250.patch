@@ -3118,7 +3118,7 @@ index ad6da2f12..0f1762b20 100644
      // n_threads is the number of threads used for generation (single token)
      // n_threads_batch is the number of threads used for prompt and batch processing (multiple tokens)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 193b88631..cbc9bdede 100644
+index 193b88631..86950f698 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -7,6 +7,7 @@
@@ -3392,7 +3392,20 @@ index 193b88631..cbc9bdede 100644
  int llama_context::encode(const llama_batch_ext & batch_inp) {
      if (batch_inp.tokens.empty()) {
          LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
-@@ -3424,6 +3639,8 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -2595,8 +2810,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         }
+     }
+ 
+-    if (!cparams.embeddings_input_dev && batch_inp.has_device_embd()) {
+-        cparams.embeddings_input_dev = true;
++    // also switch it off again: with several devices the token batches after an image would keep running on the slower graph
++    // (over RPC: 40% slower prompts, 10% slower replies). An image costs one more reserve.
++    if (cparams.embeddings_input_dev != batch_inp.has_device_embd()) {
++        cparams.embeddings_input_dev = !cparams.embeddings_input_dev;
+         sched_need_reserve = true;
+     }
+ 
+@@ -3424,6 +3641,8 @@ ggml_cgraph * llama_context::graph_reserve(
          LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
      }
  
@@ -3401,7 +3414,7 @@ index 193b88631..cbc9bdede 100644
      ggml_backend_sched_reset(sched.get());
  
      // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
-@@ -4336,7 +4553,15 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
+@@ -4336,7 +4555,15 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
  
  static constexpr uint32_t io_magic = 0xaf143cd8;
  
@@ -3417,7 +3430,7 @@ index 193b88631..cbc9bdede 100644
      llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
      try {
          io.write(&io_magic, sizeof(io_magic));
-@@ -4350,16 +4575,19 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
+@@ -4350,16 +4577,19 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
  }
  
  size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
@@ -3439,7 +3452,7 @@ index 193b88631..cbc9bdede 100644
  
          return state_seq_write_data(*io, seq_id, flags);
      } catch (const std::exception & err) {
-@@ -4369,6 +4597,8 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
+@@ -4369,6 +4599,8 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
  }
  
  size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
@@ -3448,7 +3461,7 @@ index 193b88631..cbc9bdede 100644
      std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size);
  
      try {
-@@ -4543,6 +4773,8 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
+@@ -4543,6 +4775,8 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
  }
  
  size_t llama_context::state_write_data(llama_io_write_i & io) {
@@ -3457,7 +3470,7 @@ index 193b88631..cbc9bdede 100644
      LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
  
      // write model info
-@@ -4563,6 +4795,8 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
+@@ -4563,6 +4797,8 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
  }
  
  size_t llama_context::state_read_data(llama_io_read_i & io) {
@@ -3466,7 +3479,7 @@ index 193b88631..cbc9bdede 100644
      LLAMA_LOG_DEBUG("%s: reading state\n", __func__);
  
      // read model info
-@@ -4589,6 +4823,8 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
+@@ -4589,6 +4825,8 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
  }
  
  size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -3475,7 +3488,7 @@ index 193b88631..cbc9bdede 100644
      if (memory) {
          memory->state_write(io, seq_id, flags);
      }
-@@ -4597,6 +4833,8 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
+@@ -4597,6 +4835,8 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
  }
  
  size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -3484,7 +3497,7 @@ index 193b88631..cbc9bdede 100644
      if (memory) {
          memory->state_read(io, seq_id, flags);
      }
-@@ -5687,6 +5925,14 @@ void llama_opt_epoch(
+@@ -5687,6 +5927,14 @@ void llama_opt_epoch(
          callback_eval);
  }
  

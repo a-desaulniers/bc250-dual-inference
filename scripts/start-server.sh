@@ -4,7 +4,7 @@
 #
 # Required: RPC_HOST (second board's address), API_KEY (clients send it as a Bearer token).
 # Optional: LLAMA_BIN, MODEL, MMPROJ (empty = no vision), MCP_CONFIG (empty = no MCP tools),
-#   GPU_MHZ (clock lock on both boards, default 1500, off = governor), SECOND_BOARD (user@host for
+#   GPU_MHZ (clock lock on both boards, default 1500, off = governor; above 1500 use clock-guard.py), SECOND_BOARD (user@host for
 #   the clock lock over SSH, default $USER@$RPC_HOST), SPLIT, CTX, UB,
 #   CACHE_RAM (MiB), CKPT (context checkpoints), MTP_N, BUDGET (reasoning tokens), PRESENCE, BATCH.
 # PATCHED=1: use the switches of the patched llama.cpp (docs/llama-cpp-changes.md). Both boards must run the patched
@@ -41,8 +41,14 @@ mcp=()
 
 # Lock both GPUs (the governor drops the clock while each board waits on the other).
 # Inside a distrobox container the lock has to run on the host.
-if [ "${GPU_MHZ:-1500}" != off ]; then
-  run=(env "SECOND_BOARD=${SECOND_BOARD:-$(id -un)@$RPC_HOST}" "$REPO/scripts/gpu-clock.sh" "${GPU_MHZ:-1500}")
+# Never above 1500 from here: scripts/clock-guard.py raises the clock and watches the temperatures.
+mhz=${GPU_MHZ:-1500}
+if [ "$mhz" != off ] && [ "$mhz" -gt 1500 ]; then
+  echo "note: starting at 1500 MHz; run scripts/clock-guard.py $mhz on the host to go higher" >&2
+  mhz=1500
+fi
+if [ "$mhz" != off ]; then
+  run=(env "SECOND_BOARD=${SECOND_BOARD:-$(id -un)@$RPC_HOST}" "$REPO/scripts/gpu-clock.sh" "$mhz")
   [ -f /run/.containerenv ] && run=(distrobox-host-exec "${run[@]}")
   "${run[@]}" >/dev/null 2>&1 || echo "warning: GPU clock lock failed" >&2
 fi

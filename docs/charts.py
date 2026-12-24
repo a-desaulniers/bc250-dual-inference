@@ -35,23 +35,25 @@ def save(fig, name):
         f.write(text)
 
 
-def pairs(ax, groups, stock, patched, fmt, label=True):
-    """Stock and patched bars side by side for each group."""
-    for i, (a, b) in enumerate(zip(stock, patched)):
-        for x, v, c in ((i - 0.2, a, GREY), (i + 0.2, b, GREEN)):
-            ax.bar(x, v, 0.36, color=c, edgecolor=FG, linewidth=1.5)
-            ax.text(x, v + max(patched + stock) * 0.02, fmt.format(v), ha="center", va="bottom", fontsize=15)
+def bars(ax, groups, stock, patched, fast, fmt, label=True):
+    """Three bars for each group: stock, patched, and patched at 1850 MHz."""
+    top = max(stock + patched + fast)
+    for i, row in enumerate(zip(stock, patched, fast)):
+        for dx, v, c in zip((-0.28, 0, 0.28), row, (GREY, BLUE, GREEN)):
+            ax.bar(i + dx, v, 0.25, color=c, edgecolor=FG, linewidth=1.5)
+            ax.text(i + dx, v + top * 0.02, fmt.format(v), ha="center", va="bottom", fontsize=14)
     ax.set_xticks(range(len(groups)), groups)
-    ax.set_ylim(0, max(patched + stock) * 1.15)
+    ax.set_ylim(0, top * 1.15)
     if label:
-        ax.legend([plt.Rectangle((0, 0), 1, 1, fc=c, ec=FG) for c in (GREY, GREEN)], ["stock llama.cpp", "patched"],
-                  frameon=False, loc="upper right", bbox_to_anchor=(1.0, 1.16), ncols=2, fontsize=13)
+        ax.legend([plt.Rectangle((0, 0), 1, 1, fc=c, ec=FG) for c in (GREY, BLUE, GREEN)],
+                  ["stock llama.cpp", "patched, 1500 MHz", "patched, 1850 MHz"],
+                  frameon=False, loc="upper right", bbox_to_anchor=(1.0, 1.16), ncols=3, fontsize=13)
 
 
 def speed():
     fig, ax = plt.subplots(figsize=(8.6, 4.6))
-    pairs(ax, ["12 short prompts\ntemperature 0", "12 short prompts\ntemperature 1", "longer chats\nwith thinking"],
-          [52.8, 51.9, 48.8], [92.2, 87.5, 75.1], "{:.0f}")
+    bars(ax, ["12 short prompts\ntemperature 0", "12 short prompts\ntemperature 1", "longer chats\nwith thinking"],
+          [52.8, 51.9, 48.8], [90.0, 87.2, 84.7], [98.7, 95.0, 92.8], "{:.0f}")
     ax.set_ylabel("tokens / second")
     fig.suptitle("Generation speed", fontsize=20, y=1.04)
     save(fig, "speed-patched.svg")
@@ -59,13 +61,13 @@ def speed():
 
 def history():
     steps = [("Baseline", 32), ("Tuned\nflags", 38.1), ("MTP spec.\ndecoding", 42), ("1500 MHz\nclock lock", 46.4),
-             ("CachyOS +\nBC-250 kernel", 47.8), ("Patched\nllama.cpp", 78.9)]
-    fig, ax = plt.subplots(figsize=(9.6, 4.8))
+             ("CachyOS +\nBC-250 kernel", 47.8), ("Patched\nllama.cpp", 78.9), ("1850 MHz", 85.9)]
+    fig, ax = plt.subplots(figsize=(10.4, 4.8))
     for i, (_, v) in enumerate(steps):
         ax.bar(i, v, 0.62, color=GREEN if i == len(steps) - 1 else GREY, edgecolor=FG, linewidth=1.5)
         ax.text(i, v + 1.5, f"{v:g}", ha="center", va="bottom", fontsize=15)
     ax.set_xticks(range(len(steps)), [n for n, _ in steps])
-    ax.set_ylim(0, 90)
+    ax.set_ylim(0, 98)
     ax.set_ylabel("tokens / second")
     fig.suptitle("Speed history", fontsize=20, y=0.98)
     save(fig, "speed-history.svg")
@@ -73,9 +75,9 @@ def history():
 
 def power():
     fig, (a, b) = plt.subplots(1, 2, figsize=(9.4, 4.2), width_ratios=(2, 1.15))
-    pairs(a, ["idle", "writing replies"], [52.4, 69.0], [52.7, 75.2], "{:.0f} W")
+    bars(a, ["idle", "writing replies"], [52.4, 69.0], [53.0, 83.3], [62.0, 96.2], "{:.0f}")
     a.set_ylabel("chip power (W)")
-    pairs(b, ["longer chats"], [1.41], [1.00], "{:.2f} J", label=False)
+    bars(b, ["longer chats"], [1.41], [0.98], [1.04], "{:.2f}", label=False)
     b.set_xlim(-0.6, 0.6)
     b.set_ylabel("joules / token")
     fig.suptitle("Main board: power and energy per token", fontsize=20, y=1.09)
