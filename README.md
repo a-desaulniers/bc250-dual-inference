@@ -1,10 +1,6 @@
 # Dual BC-250 Qwen4-35B-A3B, UD-IQ4_XS Inference using llama.cpp ``ggml-rpc-server``
 
-<<<<<<< HEAD
-The AMD BC-250 is a mining board built around a cut-down PlayStation 5 chip. One board has 16 GB of memory, which is not enough for a 30 GiB language model; two boards are. This repository documents how I run Qwen4-35B-A3B across a pair of them, connected by ordinary gigabit Ethernet, and includes the llama.cpp patch that makes the arrangement fast.
-=======
 This is how I run Qwen4-35B-A3B at home on two AMD BC-250s. The model is too big for one board, so it's split across both, and they talk to each other over a normal gigabit network cable.
->>>>>>> refs/remotes/origin/main
 
 **Generation runs at 75 to 92 tok/s with a 128K context.**
 
