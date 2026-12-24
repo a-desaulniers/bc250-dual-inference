@@ -40,7 +40,7 @@ Stock `ggml-rpc-server` dies without a message if the main board's `llama-server
 
 ## Accuracy
 
-The changes alter rounding, not weights. The results are in the [README](../README.md#is-it-still-as-smart). Two further checks:
+The changes alter rounding, not weights. The results are in the [README](../README.md#does-the-patch-affect-accuracy). Two further checks:
 
 - **Early starts don't disturb the model's state.** Next-token log-probabilities after a generated reply, against a full reread of the same tokens, differ by 0.219 on average with early starts and by 0.220 without. Reading the same text in two pieces, with nothing generated, gives 0.211. That is the rounding from batch sizes.
 - **Checkpoints on the boards restore exactly.** 8 of 8 resumed chats gave the same numbers as with checkpoints in host memory.
