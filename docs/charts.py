@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draws the charts of the patched build (GitHub-dark, sketched). Needs matplotlib and PatrickHand-Regular.ttf.
+"""Draws the charts (GitHub-dark, sketched). Needs matplotlib and PatrickHand-Regular.ttf.
 
 usage: docs/charts.py path/to/PatrickHand-Regular.ttf     (font: https://fonts.google.com/specimen/Patrick+Hand)
 """
@@ -53,8 +53,22 @@ def speed():
     pairs(ax, ["12 short prompts\ntemperature 0", "12 short prompts\ntemperature 1", "longer chats\nwith thinking"],
           [52.8, 51.9, 48.8], [92.2, 87.5, 75.1], "{:.0f}")
     ax.set_ylabel("tokens / second")
-    fig.suptitle("Generation speed, same prompts", fontsize=20, y=1.04)
+    fig.suptitle("Generation speed", fontsize=20, y=1.04)
     save(fig, "speed-patched.svg")
+
+
+def history():
+    steps = [("Baseline", 32), ("Tuned\nflags", 38.1), ("MTP spec.\ndecoding", 42), ("1500 MHz\nclock lock", 46.4),
+             ("CachyOS +\nBC-250 kernel", 47.8), ("Patched\nllama.cpp", 78.9)]
+    fig, ax = plt.subplots(figsize=(9.6, 4.8))
+    for i, (_, v) in enumerate(steps):
+        ax.bar(i, v, 0.62, color=GREEN if i == len(steps) - 1 else GREY, edgecolor=FG, linewidth=1.5)
+        ax.text(i, v + 1.5, f"{v:g}", ha="center", va="bottom", fontsize=15)
+    ax.set_xticks(range(len(steps)), [n for n, _ in steps])
+    ax.set_ylim(0, 90)
+    ax.set_ylabel("tokens / second")
+    fig.suptitle("Speed history", fontsize=20, y=0.98)
+    save(fig, "speed-history.svg")
 
 
 def power():
@@ -119,5 +133,5 @@ def timeline():
     save(fig, "timeline-patched.svg")
 
 
-for chart in (speed, power, memory, timeline):
+for chart in (speed, history, power, memory, timeline):
     chart()

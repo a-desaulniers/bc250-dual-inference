@@ -8,6 +8,10 @@ The boards must run the same patched build. Most parts can be switched off separ
 
 With MTP drafting, one step checks up to three tokens and yields about 2.1. In the patched build a step takes about 25.5 ms, or about 16 ms when an early start turned out right, which happens for about a third of them. Per step, the second board works about 13 ms and the main board about 9 ms; drafting and sampling take the rest.
 
+For comparison, this is a stock build on a short prompt, at about 52 tok/s. The boards take turns, so the parts add up. GPU times come from llama.cpp's Vulkan profiler (`GGML_VK_PERF_LOGGER=1`), network time from the interface byte counters, and the last part is what remains.
+
+![Where the time goes per generated token, stock build](img/token-time.svg)
+
 ## Replies
 
 | Change | Switch | Measured |
@@ -30,9 +34,13 @@ Upstream's Vulkan graph replay costs about 5% here, so the scripts turn it off w
 | **Overlap.** On long prompts, both boards work at the same time on different batches. | on; `GGML_SCHED_OVERLAP=0` turns it off; needs a large `-b` | about 30% faster |
 | **Checkpoints on the boards.** The model's state is saved in GPU memory on each board instead of being copied over the network. | `LLAMA_CKPT_DEVICE=4` | Follow-ups start after 0.3 s instead of 1.5 s |
 
+## Bug fix
+
+Stock `ggml-rpc-server` dies without a message if the main board's `llama-server` is killed while the second board is sending it data (an unhandled `SIGPIPE`). The patch fixes that, so the second board stays up and takes the next connection.
+
 ## Accuracy
 
-The changes alter rounding, not weights. The results are in the [README](../README.md#patched-llamacpp). Two further checks:
+The changes alter rounding, not weights. The results are in the [README](../README.md#is-it-still-as-smart). Two further checks:
 
 - **Early starts don't disturb the model's state.** Next-token log-probabilities after a generated reply, against a full reread of the same tokens, differ by 0.219 on average with early starts and by 0.220 without. Reading the same text in two pieces, with nothing generated, gives 0.211. That is the rounding from batch sizes.
 - **Checkpoints on the boards restore exactly.** 8 of 8 resumed chats gave the same numbers as with checkpoints in host memory.

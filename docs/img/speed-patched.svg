@@ -6272,8 +6272,8 @@ z
    </g>
   </g>
   <g id="text_19">
-   <!-- Generation speed, same prompts -->
-   <g style="fill: #c9d1d9" transform="translate(176.658375 34.88) scale(0.2 -0.2)">
+   <!-- Generation speed -->
+   <g style="fill: #c9d1d9" transform="translate(232.358375 34.88) scale(0.2 -0.2)">
     <defs>
      <path id="PatrickHand-Regular-2b" d="M 2118 4250
 Q 2426 4250 2730 4096
@@ -6313,17 +6313,6 @@ Q 576 3347 826 3642
 Q 1350 4250 2118 4250
 z
 " transform="scale(0.015625)"/>
-     <path id="PatrickHand-Regular-10" d="M 512 467
-Q 550 666 723 666
-Q 896 666 954 486
-Q 954 64 819 -275
-Q 774 -397 688 -480
-Q 602 -563 506 -563
-Q 294 -563 294 -339
-Q 294 -269 314 -205
-Q 512 19 512 467
-z
-" transform="scale(0.015625)"/>
     </defs>
     <use xlink:href="#PatrickHand-Regular-2b"/>
     <use xlink:href="#PatrickHand-Regular-49" transform="translate(48 0)"/>
@@ -6341,20 +6330,6 @@ z
     <use xlink:href="#PatrickHand-Regular-49" transform="translate(497.109375 0)"/>
     <use xlink:href="#PatrickHand-Regular-49" transform="translate(536.90625 0)"/>
     <use xlink:href="#PatrickHand-Regular-48" transform="translate(576.703125 0)"/>
-    <use xlink:href="#PatrickHand-Regular-10" transform="translate(615.703125 0)"/>
-    <use xlink:href="#PatrickHand-Regular-4" transform="translate(635.90625 0)"/>
-    <use xlink:href="#PatrickHand-Regular-57" transform="translate(658.90625 0)"/>
-    <use xlink:href="#PatrickHand-Regular-45" transform="translate(697.40625 0)"/>
-    <use xlink:href="#PatrickHand-Regular-51" transform="translate(736.609375 0)"/>
-    <use xlink:href="#PatrickHand-Regular-49" transform="translate(804.609375 0)"/>
-    <use xlink:href="#PatrickHand-Regular-4" transform="translate(844.40625 0)"/>
-    <use xlink:href="#PatrickHand-Regular-54" transform="translate(867.40625 0)"/>
-    <use xlink:href="#PatrickHand-Regular-56" transform="translate(910.203125 0)"/>
-    <use xlink:href="#PatrickHand-Regular-53" transform="translate(948.703125 0)"/>
-    <use xlink:href="#PatrickHand-Regular-51" transform="translate(989 0)"/>
-    <use xlink:href="#PatrickHand-Regular-54" transform="translate(1057 0)"/>
-    <use xlink:href="#PatrickHand-Regular-58" transform="translate(1099.796875 0)"/>
-    <use xlink:href="#PatrickHand-Regular-57" transform="translate(1134.203125 0)"/>
    </g>
   </g>
  </g>
