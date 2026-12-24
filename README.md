@@ -1,6 +1,6 @@
 # Dual BC-250 Qwen4-35B-A3B, UD-IQ4_XS Inference using llama.cpp ``ggml-rpc-server``
 
-This is how I run Qwen4-35B-A3B at home on two AMD BC-250s, the old mining boards built around a cut-down PS5 chip. The model is too big for one board, so it's split across both, and they talk to each other over a normal gigabit network cable.
+This is how I run Qwen4-35B-A3B at home on two AMD BC-250s. The model is too big for one board, so it's split across both, and they talk to each other over a normal gigabit network cable.
 
 **It writes at 75 to 92 tok/s with 128K of context, using the patched llama.cpp in this repo.**
 
